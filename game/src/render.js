@@ -1,141 +1,591 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 playfield
-// is scaled to fit the window and centred, the margin filled with the backdrop colour. Flat
-// rectangles and circles, canvas text for the HUD and the panels. Text that holds a number is
-// rebuilt only when the number changes, so a frame allocates nothing.
-import { FIELD, FONT, LIVES, PALETTE } from './config.js';
-import { KIND_COIN } from './world.js';
+// FINAL WHISTLE — rendering.
+// One job: draw everything on the canvas. Reads state, writes pixels.
+// No game logic here. Font stack is generic system fonts only.
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
+import { BALL, BOX, CENTRE_R, COLOURS, CORNER_R, GOAL, MATCH_SECONDS, PITCH, PLAYER, SIX, VIEW } from './config.js';
+import { allPlayers, speedFactor } from './players.js';
+import { goalCentreY } from './config.js';
+import { passAccuracy, possessionPct } from './match.js';
+import { TACTIC_ORDER, tacticOf } from './tactics.js';
 
-/** The panel's width; its height grows with its lines: room for the title, the lines and the prompt. */
-const PANEL = { width: 600, top: 134, line: 34, bottom: 70 };
-const LIFE_SIZE = 20;
-const LIFE_GAP = 8;
+const FONT = 'Arial, Helvetica, sans-serif';
 
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
+function fmtClock(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const scoreLabel = cachedLabel('Score ');
-  const levelLabel = cachedLabel('Level ');
-  const finalLabel = cachedLabel('Score ');
-  const bestLabel = cachedLabel('Best ');
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
+// Deterministic crowd dots (fixed seed, computed once at load).
+const CROWD = (() => {
+  let a = 1234567;
+  const next = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const dots = [];
+  for (let i = 0; i < 900; i++) {
+    dots.push({ x: next() * VIEW.W, y: next() * VIEW.H, c: next() });
   }
+  return dots;
+})();
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
-    context.fillStyle = color;
-    context.textAlign = align;
-    context.fillText(value, x, y);
+function drawStands(ctx) {
+  ctx.fillStyle = COLOURS.bg;
+  ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  // Crowd: faint dots everywhere outside the pitch.
+  for (const d of CROWD) {
+    if (d.x > PITCH.x - 8 && d.x < PITCH.x + PITCH.w + 8
+      && d.y > PITCH.y - 8 && d.y < PITCH.y + PITCH.h + 8) continue;
+    ctx.fillStyle = d.c < 0.5 ? 'rgba(233,204,134,0.16)' : 'rgba(180,210,230,0.13)';
+    ctx.fillRect(d.x, d.y, 2, 2);
   }
+  // Floodlight glow in the corners.
+  const glow = (x, y) => {
+    const g = ctx.createRadialGradient(x, y, 4, x, y, 260);
+    g.addColorStop(0, 'rgba(240,244,255,0.14)');
+    g.addColorStop(1, 'rgba(240,244,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - 260, y - 260, 520, 520);
+  };
+  glow(60, 60);
+  glow(VIEW.W - 60, 60);
+  glow(60, VIEW.H - 60);
+  glow(VIEW.W - 60, VIEW.H - 60);
+}
 
-  function drawField(state) {
-    context.fillStyle = PALETTE.sky;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    context.fillStyle = PALETTE.ground;
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-
-    const items = state.items;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      if (item.kind === KIND_COIN) {
-        context.fillStyle = PALETTE.coin;
-        context.beginPath();
-        context.arc(item.x + item.width / 2, item.y + item.height / 2, item.width / 2, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillStyle = PALETTE.block;
-        context.fillRect(item.x, item.y, item.width, item.height);
-      }
-    }
-
-    const player = state.player;
-    // Blink while invulnerable after a hit: hidden on every other tenth of a second.
-    if (player.invulnerable === 0 || Math.floor(player.invulnerable * 10) % 2 === 1) {
-      context.fillStyle = PALETTE.player;
-      context.fillRect(player.x, player.y, player.width, player.height);
-    }
+function drawPitch(ctx) {
+  const { x, y, w, h } = PITCH;
+  // Mowing stripes.
+  const bands = 10;
+  for (let i = 0; i < bands; i++) {
+    ctx.fillStyle = i % 2 === 0 ? COLOURS.pitchA : COLOURS.pitchB;
+    ctx.fillRect(x + (w / bands) * i, y, w / bands + 1, h);
   }
-
-  function drawHud(state) {
-    context.textBaseline = 'top';
-    text(scoreLabel(state.score), 24, 20, 28, PALETTE.text, 'left');
-    text(levelLabel(state.level), FIELD.width / 2, 20, 28, PALETTE.text, 'center');
-    const firstLife = FIELD.width - 24 - LIVES * (LIFE_SIZE + LIFE_GAP) + LIFE_GAP;
-    text('Lives', firstLife - 12, 20, 28, PALETTE.text, 'right');
-    for (let life = 0; life < LIVES; life += 1) {
-      context.fillStyle = life < state.lives ? PALETTE.player : PALETTE.ground;
-      context.fillRect(firstLife + life * (LIFE_SIZE + LIFE_GAP), 24, LIFE_SIZE, LIFE_SIZE);
-    }
-  }
-
-  function drawPanel(title, lines, prompt) {
-    const height = PANEL.top + lines.length * PANEL.line + PANEL.bottom;
-    const x = (FIELD.width - PANEL.width) / 2;
-    const y = (FIELD.height - height) / 2;
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, PANEL.width, height);
-    context.textBaseline = 'alphabetic';
-    text(title, FIELD.width / 2, y + 78, 48, PALETTE.text, 'center');
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], FIELD.width / 2, y + PANEL.top + index * PANEL.line, 22, PALETTE.muted, 'center');
-    }
-    text(prompt, FIELD.width / 2, y + height - 40, 24, PALETTE.coin, 'center');
-  }
-
-  const TITLE_LINES = ['Dodge the red blocks. Catch the gold coins.', 'Move with ← → or A D.  Pause with P.', ''];
-  const PAUSED_LINES = ['The blocks will wait for you.'];
-  const OVER_LINES = ['', ''];
-
-  /** Paint one frame: the field, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = PALETTE.backdrop;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawField(state);
-    if (screen === SCREEN_TITLE) {
-      TITLE_LINES[2] = bestLabel(best);
-      drawPanel('Block Dodger', TITLE_LINES, 'Press Space or click to start');
-      return;
-    }
-    drawHud(state);
-    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume');
-    else if (screen === SCREEN_OVER) {
-      OVER_LINES[0] = finalLabel(state.score);
-      OVER_LINES[1] = bestLabel(best);
-      drawPanel('Game over', OVER_LINES, 'Press Space or click to play again');
+  ctx.strokeStyle = COLOURS.line;
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(x, y, w, h);
+  // Halfway line + centre circle + spot.
+  ctx.beginPath();
+  ctx.moveTo(x + w / 2, y);
+  ctx.lineTo(x + w / 2, y + h);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(x + w / 2, y + h / 2, CENTRE_R, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = COLOURS.line;
+  ctx.beginPath();
+  ctx.arc(x + w / 2, y + h / 2, 4, 0, Math.PI * 2);
+  ctx.fill();
+  const cy = y + h / 2;
+  // Penalty boxes, goal areas, spots, corner arcs — both ends.
+  for (const side of [0, 1]) {
+    const gx = side === 0 ? x : x + w;
+    const dir = side === 0 ? 1 : -1;
+    ctx.strokeRect(
+      side === 0 ? x : x + w - BOX.depth, cy - BOX.half, BOX.depth, BOX.half * 2,
+    );
+    ctx.strokeRect(
+      side === 0 ? x : x + w - SIX.depth, cy - SIX.half, SIX.depth, SIX.half * 2,
+    );
+    ctx.beginPath();
+    ctx.arc(gx + dir * (BOX.depth - 34), cy, 4, 0, Math.PI * 2);
+    ctx.fill();
+    // Corner arcs.
+    for (const cy2 of [y, y + h]) {
+      ctx.beginPath();
+      ctx.arc(side === 0 ? x : x + w, cy2, CORNER_R, 0, Math.PI * 2);
+      ctx.stroke();
     }
   }
+}
 
-  resize();
-  window.addEventListener('resize', resize);
-  return { draw };
+function drawGoals(ctx) {
+  const cy = goalCentreY();
+  for (const side of [0, 1]) {
+    const gx = side === 0 ? PITCH.x : PITCH.x + PITCH.w;
+    const dir = side === 0 ? -1 : 1;
+    const nx = gx + dir * GOAL.depth;
+    // Net.
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fillRect(Math.min(gx, nx), cy - GOAL.half, GOAL.depth, GOAL.half * 2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const yy = cy - GOAL.half + (GOAL.half * 2 * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(gx, yy);
+      ctx.lineTo(nx, yy);
+      ctx.stroke();
+    }
+    for (let i = 1; i < 3; i++) {
+      const xx = gx + dir * (GOAL.depth * i) / 3;
+      ctx.beginPath();
+      ctx.moveTo(xx, cy - GOAL.half);
+      ctx.lineTo(xx, cy + GOAL.half);
+      ctx.stroke();
+    }
+    // Frame.
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(gx, cy - GOAL.half);
+    ctx.lineTo(nx, cy - GOAL.half);
+    ctx.lineTo(nx, cy + GOAL.half);
+    ctx.lineTo(gx, cy + GOAL.half);
+    ctx.stroke();
+    // Posts.
+    ctx.fillStyle = '#FFFFFF';
+    for (const py of [cy - GOAL.half, cy + GOAL.half]) {
+      ctx.beginPath();
+      ctx.arc(gx, py, GOAL.postR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawPlayer(ctx, p, isControlled) {
+  const r = PLAYER.r;
+  // Shadow.
+  ctx.fillStyle = COLOURS.shadow;
+  ctx.beginPath();
+  ctx.ellipse(p.x + 3, p.y + r * 0.75, r * 0.95, r * 0.45, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Selection ring.
+  if (isControlled) {
+    ctx.strokeStyle = COLOURS.accent;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r + 6, 0, Math.PI * 2);
+    ctx.stroke();
+    // Small marker above the controlled player.
+    ctx.fillStyle = COLOURS.accent;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - r - 14);
+    ctx.lineTo(p.x - 6, p.y - r - 24);
+    ctx.lineTo(p.x + 6, p.y - r - 24);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Body.
+  const body = p.team === 'home' ? COLOURS.home : COLOURS.away;
+  const dark = p.team === 'home' ? COLOURS.homeDark : COLOURS.awayDark;
+  const g = ctx.createRadialGradient(p.x - 5, p.y - 6, 2, p.x, p.y, r + 2);
+  g.addColorStop(0, '#FFFFFF');
+  g.addColorStop(0.25, body);
+  g.addColorStop(1, dark);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  // Shirt number.
+  ctx.fillStyle = '#FFFFFF';
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.lineWidth = 3;
+  ctx.font = `bold 14px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.strokeText(String(p.num), p.x, p.y + 0.5);
+  ctx.fillText(String(p.num), p.x, p.y + 0.5);
+  // Stamina: full bar under the controlled player, slim bar for anyone low.
+  const showBar = isControlled || p.stamina < PLAYER.lowStamina;
+  if (showBar) {
+    const w = isControlled ? 40 : 30;
+    const frac = p.stamina / PLAYER.staminaMax;
+    const bx = p.x - w / 2;
+    const by = p.y + r + (isControlled ? 7 : 5);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(bx - 1, by - 1, w + 2, 6);
+    ctx.fillStyle = frac > 0.5 ? COLOURS.ok : frac > 0.25 ? COLOURS.accent : COLOURS.danger;
+    ctx.fillRect(bx, by, w * frac, 4);
+  }
+}
+
+function drawBall(ctx, b) {
+  ctx.fillStyle = COLOURS.shadow;
+  ctx.beginPath();
+  ctx.ellipse(b.x + 3, b.y + 5, BALL.r, BALL.r * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = COLOURS.ball;
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, BALL.r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = '#222222';
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawGuides(ctx, state, ui) {
+  const p = state.controlled;
+  const b = state.ball;
+  // Pass in flight: dashed line from the ball to the intended receiver.
+  if (state.pendingPass && !b.owner) {
+    const t = state.pendingPass.to;
+    ctx.strokeStyle = 'rgba(233,204,134,0.85)';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([8, 7]);
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y);
+    ctx.lineTo(t.x, t.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLOURS.accent;
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Shoot guide: while the mouse is held and we have the ball, show the
+  // aim arrow and a power bar.
+  if (ui.shootHold > 0 && b.owner === p && state.phase === 'play') {
+    const ang = Math.atan2(ui.mouseY - p.y, ui.mouseX - p.x);
+    const len = 50 + ui.shootHold * 130;
+    const ex = p.x + Math.cos(ang) * len;
+    const ey = p.y + Math.sin(ang) * len;
+    ctx.strokeStyle = 'rgba(233,204,134,0.95)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(p.x + Math.cos(ang) * 22, p.y + Math.sin(ang) * 22);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+    // Arrowhead.
+    ctx.fillStyle = COLOURS.accent;
+    ctx.beginPath();
+    ctx.moveTo(ex + Math.cos(ang) * 12, ey + Math.sin(ang) * 12);
+    ctx.lineTo(ex + Math.cos(ang + 2.6) * 12, ey + Math.sin(ang + 2.6) * 12);
+    ctx.lineTo(ex + Math.cos(ang - 2.6) * 12, ey + Math.sin(ang - 2.6) * 12);
+    ctx.closePath();
+    ctx.fill();
+    // Power bar above the player.
+    const bw = 54;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(p.x - bw / 2 - 1, p.y - 34, bw + 2, 9);
+    ctx.fillStyle = ui.shootHold > 0.75 ? COLOURS.danger : COLOURS.accent;
+    ctx.fillRect(p.x - bw / 2, p.y - 33, bw * ui.shootHold, 7);
+  }
+}
+
+function drawHUD(ctx, state, ui) {
+  // Scoreboard, top centre.
+  const bw = 340;
+  const bx = (VIEW.W - bw) / 2;
+  ctx.fillStyle = COLOURS.hudBg;
+  roundRect(ctx, bx, 10, bw, 62, 10);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.hudLine;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 28px ${FONT}`;
+  ctx.fillStyle = '#FFFFFF';
+  const score = `${state.score.home}  :  ${state.score.away}`;
+  ctx.fillText(score, VIEW.W / 2, 32);
+  ctx.font = `bold 15px ${FONT}`;
+  ctx.fillStyle = COLOURS.home;
+  ctx.textAlign = 'right';
+  ctx.fillText('YOU', bx + 78, 32);
+  ctx.fillStyle = COLOURS.away;
+  ctx.textAlign = 'left';
+  ctx.fillText('CPU', bx + bw - 78, 32);
+  // Clock under the score, with a small red tint in the final 30s.
+  ctx.font = `bold 20px ${FONT}`;
+  ctx.fillStyle = state.timeLeft <= 30 && state.phase === 'play' ? '#FF9A7A' : '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.fillText(fmtClock(state.timeLeft), VIEW.W / 2, 58);
+  // Tactic badge, top left.
+  const t = tacticOf(state.tactic);
+  ctx.fillStyle = COLOURS.hudBg;
+  roundRect(ctx, 14, 10, 218, 62, 10);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.hudLine;
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = `bold 17px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillText(t.label, 28, 30);
+  ctx.font = `15px ${FONT}`;
+  ctx.fillStyle = '#D7E4EA';
+  ctx.fillText(t.blurb, 28, 54);
+  // Keys hint, top right.
+  ctx.fillStyle = COLOURS.hudBg;
+  roundRect(ctx, VIEW.W - 232, 10, 218, 62, 10);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.hudLine;
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = `15px ${FONT}`;
+  ctx.fillStyle = '#D7E4EA';
+  ctx.fillText('1/2/3  Tactics', VIEW.W - 218, 30);
+  ctx.fillText(`Esc  Pause    M  ${ui.muted ? 'Unmute' : 'Mute'}`, VIEW.W - 218, 54);
+  // Bottom hint line.
+  ctx.font = `15px ${FONT}`;
+  ctx.fillStyle = 'rgba(215,228,234,0.85)';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    'WASD move  ·  Shift dash  ·  Space pass  ·  Hold mouse to shoot  ·  E tackle  ·  Q switch player',
+    VIEW.W / 2, VIEW.H - 14,
+  );
+}
+
+function drawGoalBanner(ctx, state) {
+  const info = state.goalInfo;
+  if (!info) return;
+  const a = Math.min(1, state.phaseT * 3);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.fillStyle = 'rgba(16,29,43,0.55)';
+  ctx.fillRect(0, 210, VIEW.W, 190);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 92px ${FONT}`;
+  ctx.fillStyle = info.team === 'home' ? COLOURS.home : COLOURS.away;
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+  ctx.lineWidth = 8;
+  ctx.strokeText('GOAL!', VIEW.W / 2, 272);
+  ctx.fillText('GOAL!', VIEW.W / 2, 272);
+  ctx.font = `bold 34px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillText(info.classification, VIEW.W / 2, 348);
+  ctx.restore();
+}
+
+// ---------- overlays ----------
+
+export function buttonRects(screen) {
+  if (screen === 'title') {
+    return [
+      { id: 'play', x: VIEW.W / 2 - 130, y: 452, w: 260, h: 58, label: 'PLAY' },
+      { id: 'howto', x: VIEW.W / 2 - 130, y: 524, w: 260, h: 58, label: 'HOW TO PLAY' },
+    ];
+  }
+  if (screen === 'howto') {
+    return [
+      { id: 'close', x: VIEW.W / 2 - 130, y: 596, w: 260, h: 52, label: 'GOT IT' },
+    ];
+  }
+  if (screen === 'pause') {
+    return [
+      { id: 'resume', x: VIEW.W / 2 - 130, y: 380, w: 260, h: 54, label: 'RESUME' },
+      { id: 'howto', x: VIEW.W / 2 - 130, y: 446, w: 260, h: 54, label: 'HOW TO PLAY' },
+      { id: 'title', x: VIEW.W / 2 - 130, y: 512, w: 260, h: 54, label: 'QUIT TO TITLE' },
+    ];
+  }
+  if (screen === 'fulltime') {
+    return [
+      { id: 'rematch', x: VIEW.W / 2 - 270, y: 596, w: 250, h: 56, label: 'REMATCH' },
+      { id: 'title', x: VIEW.W / 2 + 20, y: 596, w: 250, h: 56, label: 'TITLE' },
+    ];
+  }
+  return [];
+}
+
+function drawButton(ctx, b, primary) {
+  ctx.fillStyle = primary ? COLOURS.accent : 'rgba(16,29,43,0.9)';
+  roundRect(ctx, b.x, b.y, b.w, b.h, 10);
+  ctx.fill();
+  ctx.strokeStyle = primary ? COLOURS.accent : 'rgba(233,204,134,0.6)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.font = `bold 21px ${FONT}`;
+  ctx.fillStyle = primary ? '#101D2B' : '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+}
+
+function drawTitle(ctx, state) {
+  ctx.fillStyle = 'rgba(16,29,43,0.72)';
+  ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 92px ${FONT}`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.lineWidth = 6;
+  ctx.strokeText('FINAL WHISTLE', VIEW.W / 2, 208);
+  ctx.fillText('FINAL WHISTLE', VIEW.W / 2, 208);
+  ctx.font = `bold 26px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillText('Five players. Three minutes. One last chance.', VIEW.W / 2, 282);
+  ctx.font = `19px ${FONT}`;
+  ctx.fillStyle = '#D7E4EA';
+  ctx.fillText('Outscore the CPU before the clock runs out. Tactics win matches.', VIEW.W / 2, 330);
+  // Tactic chips.
+  const chips = TACTIC_ORDER.map((n) => tacticOf(n).label);
+  ctx.font = `bold 16px ${FONT}`;
+  let cx = VIEW.W / 2 - 190;
+  for (const c of chips) {
+    const w = ctx.measureText(c).width + 34;
+    ctx.fillStyle = 'rgba(233,204,134,0.14)';
+    roundRect(ctx, cx, 372, w, 36, 18);
+    ctx.fill();
+    ctx.strokeStyle = COLOURS.hudLine;
+    ctx.stroke();
+    ctx.fillStyle = COLOURS.accent;
+    ctx.fillText(c, cx + w / 2, 391);
+    cx += w + 14;
+  }
+  for (const b of buttonRects('title')) drawButton(ctx, b, b.id === 'play');
+  ctx.font = `15px ${FONT}`;
+  ctx.fillStyle = 'rgba(215,228,234,0.8)';
+  ctx.fillText('WASD move  ·  Space pass  ·  Hold mouse to shoot  ·  1/2/3 tactics', VIEW.W / 2, 622);
+}
+
+const HOWTO_ROWS = [
+  ['WASD / Arrows', 'Move the ringed player'],
+  ['Shift', 'Dash (drains stamina)'],
+  ['Space', 'Pass to the best open teammate'],
+  ['Mouse hold + release', 'Aim and shoot — longer hold, harder shot'],
+  ['E', 'Tackle the ball carrier'],
+  ['Q', 'Switch to the player nearest the ball'],
+  ['1 / 2 / 3', 'BALANCED / HIGH PRESS / COUNTER'],
+  ['Esc', 'Pause'],
+  ['M', 'Mute / unmute'],
+];
+
+function drawHowTo(ctx) {
+  ctx.fillStyle = 'rgba(16,29,43,0.82)';
+  ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  const px = VIEW.W / 2 - 330;
+  ctx.fillStyle = 'rgba(24,44,62,0.98)';
+  roundRect(ctx, px, 78, 660, 496, 14);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.hudLine;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 36px ${FONT}`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillText('HOW TO PLAY', VIEW.W / 2, 122);
+  ctx.font = `17px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillText('You are the cyan team. Attack the goal on the right.', VIEW.W / 2, 160);
+  ctx.textAlign = 'left';
+  let y = 206;
+  for (const [key, desc] of HOWTO_ROWS) {
+    ctx.font = `bold 17px ${FONT}`;
+    ctx.fillStyle = COLOURS.accent;
+    ctx.fillText(key, px + 36, y);
+    ctx.font = `17px ${FONT}`;
+    ctx.fillStyle = '#E8F0F3';
+    ctx.fillText(desc, px + 250, y);
+    y += 34;
+  }
+  ctx.font = `16px ${FONT}`;
+  ctx.fillStyle = '#D7E4EA';
+  ctx.textAlign = 'center';
+  ctx.fillText('Stamina matters: dashing and pressing tire players out.', VIEW.W / 2, y + 8);
+  ctx.fillText('Win the ball in your own half and score fast for a LIGHTNING COUNTER.', VIEW.W / 2, y + 34);
+  for (const b of buttonRects('howto')) drawButton(ctx, b, true);
+}
+
+function drawPause(ctx) {
+  ctx.fillStyle = 'rgba(16,29,43,0.66)';
+  ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 64px ${FONT}`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillText('PAUSED', VIEW.W / 2, 300);
+  for (const b of buttonRects('pause')) drawButton(ctx, b, b.id === 'resume');
+}
+
+function drawFullTime(ctx, state) {
+  ctx.fillStyle = 'rgba(16,29,43,0.78)';
+  ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  const px = VIEW.W / 2 - 340;
+  ctx.fillStyle = 'rgba(24,44,62,0.98)';
+  roundRect(ctx, px, 60, 680, 516, 14);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.hudLine;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 44px ${FONT}`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillText('FULL TIME', VIEW.W / 2, 106);
+  ctx.font = `bold 52px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillText(`${state.score.home}  :  ${state.score.away}`, VIEW.W / 2, 172);
+  const result = state.winner === 'home' ? 'YOU WIN'
+    : state.winner === 'away' ? 'YOU LOSE' : 'DRAW';
+  ctx.font = `bold 30px ${FONT}`;
+  ctx.fillStyle = state.winner === 'home' ? COLOURS.ok : state.winner === 'away' ? '#FF9A7A' : COLOURS.accent;
+  ctx.fillText(result, VIEW.W / 2, 226);
+  const poss = possessionPct(state);
+  const rows = [
+    ['Shots', state.stats.home.shots, state.stats.away.shots],
+    ['Shots on target', state.stats.home.onTarget, state.stats.away.onTarget],
+    ['Possession', `${poss.home}%`, `${poss.away}%`],
+    ['Pass accuracy', `${passAccuracy(state.stats.home)}%`, `${passAccuracy(state.stats.away)}%`],
+    ['Tackles won', state.stats.home.tackles, state.stats.away.tackles],
+  ];
+  ctx.font = `bold 19px ${FONT}`;
+  ctx.fillStyle = COLOURS.accent;
+  ctx.textAlign = 'center';
+  ctx.fillText('YOU', VIEW.W / 2 - 190, 282);
+  ctx.fillText('CPU', VIEW.W / 2 + 190, 282);
+  ctx.textAlign = 'left';
+  let y = 318;
+  for (const [label, h, a] of rows) {
+    ctx.font = `18px ${FONT}`;
+    ctx.fillStyle = '#D7E4EA';
+    ctx.fillText(label, px + 60, y);
+    ctx.font = `bold 20px ${FONT}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(h), VIEW.W / 2 - 190, y);
+    ctx.fillText(String(a), VIEW.W / 2 + 190, y);
+    ctx.textAlign = 'left';
+    y += 38;
+  }
+  for (const b of buttonRects('fulltime')) drawButton(ctx, b, b.id === 'rematch');
+}
+
+// ---------- main entry ----------
+
+export function draw(ctx, state, ui) {
+  drawStands(ctx);
+  drawPitch(ctx);
+  drawGoals(ctx);
+  const players = allPlayers(state);
+  // Draw away players first, then home, then the ball on top.
+  for (const p of players.filter((p) => p.team === 'away')) {
+    drawPlayer(ctx, p, false);
+  }
+  for (const p of players.filter((p) => p.team === 'home')) {
+    drawPlayer(ctx, p, p === state.controlled && ui.screen === 'game');
+  }
+  drawBall(ctx, state.ball);
+  drawGuides(ctx, state, ui);
+  if (ui.screen === 'game' || ui.screen === 'pause') {
+    drawHUD(ctx, state, ui);
+  }
+  if (state.phase === 'goal' && ui.screen === 'game') {
+    drawGoalBanner(ctx, state);
+  }
+  if (ui.screen === 'title') drawTitle(ctx, state);
+  else if (ui.screen === 'howto') drawHowTo(ctx);
+  else if (ui.screen === 'pause') drawPause(ctx);
+  else if (ui.screen === 'fulltime') drawFullTime(ctx, state);
 }
