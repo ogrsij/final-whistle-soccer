@@ -8,28 +8,28 @@ import { createMatch, update } from './match.js';
 import { autoInput } from './ai.js';
 import { TIMING } from './config.js';
 
-const DT = 1 / 60;
+const SHOT_DT = 1 / 60;
 
 // Step the real game forward `seconds` of play with both teams driven by
 // AI (the human side uses autoInput, the same decisions a teammate AI
 // would make). No rendering happens during the sim.
 export function simulateSeconds(state, seconds, seed) {
-  const steps = Math.round(seconds / DT);
+  const steps = Math.round(seconds / SHOT_DT);
   for (let i = 0; i < steps; i++) {
     if (state.phase === 'fulltime') break;
     const input = autoInput(state, state.rng);
-    update(state, input, DT);
+    update(state, input, SHOT_DT);
   }
   return state;
 }
 
 // Run the sim until `test(state)` is true, or the step budget is spent.
 function simulateUntil(state, test, maxSeconds) {
-  const steps = Math.round(maxSeconds / DT);
+  const steps = Math.round(maxSeconds / SHOT_DT);
   for (let i = 0; i < steps; i++) {
     if (state.phase === 'fulltime') break;
     if (test(state)) return true;
-    update(state, autoInput(state, state.rng), DT);
+    update(state, autoInput(state, state.rng), SHOT_DT);
   }
   return test(state);
 }
@@ -73,7 +73,7 @@ export function buildShot(name, seed) {
         state.ball.owner.passCd = 0;
         const input = autoInput(state, state.rng);
         input.pass = true;
-        update(state, input, DT);
+        update(state, input, SHOT_DT);
       }
       return { state, screen: 'game' };
     }
@@ -90,8 +90,8 @@ export function buildShot(name, seed) {
         if (scored) {
           simulateSeconds(state, 0, s); // no-op, keeps the shape clear
           // Advance a little into the celebration for the banner + net.
-          for (let i = 0; i < Math.round(0.8 / DT); i++) {
-            update(state, autoInput(state, state.rng), DT);
+          for (let i = 0; i < Math.round(0.8 / SHOT_DT); i++) {
+            update(state, autoInput(state, state.rng), SHOT_DT);
           }
           return { state, screen: 'game' };
         }
@@ -110,10 +110,10 @@ export function buildShot(name, seed) {
       // Shoot point-blank at the goal; step until the goal registers.
       const input = autoInput(state, state.rng);
       input.shoot = { angle: 0, power: 900 };
-      update(state, input, DT);
+      update(state, input, SHOT_DT);
       simulateUntil(state, (st) => st.phase === 'goal', 5);
-      for (let i = 0; i < Math.round(0.8 / DT); i++) {
-        update(state, autoInput(state, state.rng), DT);
+      for (let i = 0; i < Math.round(0.8 / SHOT_DT); i++) {
+        update(state, autoInput(state, state.rng), SHOT_DT);
       }
       return { state, screen: 'game' };
     }
