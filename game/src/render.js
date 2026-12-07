@@ -543,7 +543,7 @@ function drawFullTime(ctx, state) {
   ctx.font = `bold 19px ${FONT}`;
   ctx.fillStyle = COLOURS.accent;
   ctx.textAlign = 'center';
-  ctx.fillText('YOU', VIEW.W / 2 - 190, 282);
+  ctx.fillText('YOU', VIEW.W / 2 - 80, 282);
   ctx.fillText('CPU', VIEW.W / 2 + 190, 282);
   ctx.textAlign = 'left';
   let y = 318;
@@ -554,7 +554,7 @@ function drawFullTime(ctx, state) {
     ctx.font = `bold 20px ${FONT}`;
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
-    ctx.fillText(String(h), VIEW.W / 2 - 190, y);
+    ctx.fillText(String(h), VIEW.W / 2 - 80, y);
     ctx.fillText(String(a), VIEW.W / 2 + 190, y);
     ctx.textAlign = 'left';
     y += 38;
