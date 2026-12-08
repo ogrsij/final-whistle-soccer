@@ -60,8 +60,10 @@ function boot() {
     if (state.tactic === name) return;
     state.tactic = name;
     const t = tacticOf(name);
-    toastText = `TACTIC — ${t.label}`;
-    toastT = 1.6;
+    // Name AND effect, briefly: the player should learn what the
+    // switch actually does from the toast itself.
+    toastText = `TACTIC — ${t.label}: ${t.blurb}`;
+    toastT = 1.9;
   }
 
   function startMatch(seed) {

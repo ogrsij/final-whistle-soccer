@@ -42,6 +42,7 @@ export function createPlayer(team, role, slot, num) {
     decision: null,     // ai.js cached decision {mx,my,dash,pass,shoot,tackle}
     pressing: false,
     beaten: false,      // marked when a dribbler gets past this player
+    beatClose: false,   // a carrier has closed in — beat not yet earned
     gkDive: 0,          // goalkeeper dive timer
   };
 }

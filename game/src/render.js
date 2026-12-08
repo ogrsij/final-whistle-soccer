@@ -4,6 +4,7 @@
 
 import { BALL, BOX, CENTRE_R, COLOURS, CORNER_R, GOAL, MATCH_SECONDS, PITCH, PLAYER, SIX, VIEW } from './config.js';
 import { allPlayers, speedFactor } from './players.js';
+import { passLaneTargets } from './ai.js';
 import { goalCentreY } from './config.js';
 import { passAccuracy, possessionPct } from './match.js';
 import { TACTIC_ORDER, tacticOf } from './tactics.js';
@@ -190,18 +191,21 @@ function drawGoals(ctx, state) {
   for (const side of [0, 1]) {
     const gx = side === 0 ? PITCH.x : PITCH.x + PITCH.w;
     const dir = side === 0 ? -1 : 1;
-    // Net bulge: while a goal celebration runs, the net of the goal
-    // that was scored in swells outward, then settles.
+    // Net bulge + ripple: while a goal celebration runs, the net of
+    // the goal that was scored in swells outward and shivers — the
+    // horizontal strands bow with a travelling wave — then settles.
     let bulge = 0;
+    let ripple = 0;
     if (state && state.phase === 'goal' && state.goalInfo) {
       const scoredRight = state.goalInfo.team === 'home';
       if ((side === 1) === scoredRight) {
-        bulge = Math.sin(Math.min(1, state.phaseT / 0.5) * Math.PI) * 8;
+        bulge = Math.sin(Math.min(1, state.phaseT / 0.5) * Math.PI) * 11;
+        ripple = Math.sin(state.phaseT * 17) * 2.2 * Math.max(0, 1 - state.phaseT / 1.6);
       }
     }
     const nx = gx + dir * (GOAL.depth + bulge);
     // Net.
-    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fillStyle = bulge > 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.10)';
     ctx.fillRect(Math.min(gx, nx), cy - GOAL.half, GOAL.depth + bulge, GOAL.half * 2);
     ctx.strokeStyle = 'rgba(255,255,255,0.45)';
     ctx.lineWidth = 1;
@@ -209,6 +213,7 @@ function drawGoals(ctx, state) {
       const yy = cy - GOAL.half + (GOAL.half * 2 * i) / 4;
       ctx.beginPath();
       ctx.moveTo(gx, yy);
+      ctx.lineTo((gx + nx) / 2, yy + ripple * (i % 2 === 0 ? 1 : -1));
       ctx.lineTo(nx, yy);
       ctx.stroke();
     }
@@ -318,18 +323,20 @@ function drawBall(ctx, b) {
   const last = ballTrail[ballTrail.length - 1];
   if (!last || Math.hypot(b.x - last.x, b.y - last.y) > 3) {
     ballTrail.push({ x: b.x, y: b.y });
-    if (ballTrail.length > 14) ballTrail.shift();
+    if (ballTrail.length > 18) ballTrail.shift();
   }
   // Trail: only while the ball is loose and travelling fast (a shot or
-  // a driven pass) — a fading comet behind the ball.
+  // a driven pass) — a fading comet behind the ball, longer and
+  // brighter the harder the ball was struck.
   const speed = Math.hypot(b.vx, b.vy);
   if (!b.owner && speed > 260) {
+    const heat = Math.min(1, (speed - 260) / 500);
     for (let i = 0; i < ballTrail.length - 1; i++) {
       const t = ballTrail[i];
       const f = (i + 1) / ballTrail.length;
-      ctx.fillStyle = `rgba(245,242,232,${0.20 * f})`;
+      ctx.fillStyle = `rgba(245,242,232,${(0.20 + 0.13 * heat) * f})`;
       ctx.beginPath();
-      ctx.arc(t.x, t.y, BALL.r * (0.35 + 0.5 * f), 0, Math.PI * 2);
+      ctx.arc(t.x, t.y, BALL.r * (0.35 + 0.55 * f), 0, Math.PI * 2);
       ctx.fill();
     }
   } else if (b.owner) {
@@ -350,6 +357,85 @@ function drawBall(ctx, b) {
   ctx.beginPath();
   ctx.arc(b.x, b.y, 2.5, 0, Math.PI * 2);
   ctx.fill();
+}
+
+// BALANCED pass lanes: while the home carrier has the ball, the
+// game's own best passing options (the same ranking applyPass uses)
+// are drawn as faint dotted lanes, so the shape of the attack reads
+// at a glance. Only in BALANCED — the other tactics have their own
+// visual language (press rings, counter arrows). Drawn before the
+// players, behind the shirt numbers.
+function drawPassLanes(ctx, state) {
+  if (state.tactic !== 'BALANCED') return;
+  if (state.phase !== 'play') return;
+  const carrier = state.ball.owner;
+  if (!carrier || carrier.team !== 'home') return;
+  const targets = passLaneTargets(state, carrier, 3);
+  ctx.strokeStyle = 'rgba(233,204,134,0.30)';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([3, 8]);
+  for (const t of targets) {
+    ctx.beginPath();
+    ctx.moveTo(carrier.x, carrier.y);
+    ctx.lineTo(t.x, t.y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+// Press rings: a translucent ring at the feet of every player the AI
+// has actually sent to press (p.pressing is set from the real press
+// decisions in match.js — in HIGH PRESS that is the nearest man plus
+// support; in other tactics it is whoever is engaging). Team colour,
+// so a high press reads as a wave of rings closing on the carrier.
+function drawPressRings(ctx, state, t) {
+  if (state.phase !== 'play' && state.phase !== 'kickoff') return;
+  for (const p of allPlayers(state)) {
+    if (!p.pressing) continue;
+    const col = p.team === 'home' ? '56,199,228' : '243,138,82';
+    const pulse = 1 + Math.sin(t * 5 + p.x * 0.05) * 0.06;
+    ctx.strokeStyle = `rgba(${col},0.42)`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + PLAYER.r * 0.55, (PLAYER.r + 7) * pulse, (PLAYER.r + 7) * 0.45 * pulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(${col},0.18)`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + PLAYER.r * 0.55, (PLAYER.r + 13) * pulse, (PLAYER.r + 13) * 0.45 * pulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+// Counter-attack arrows: the COUNTER tactic's visual signature. In
+// the moments right after the home team wins the ball (state.justWon,
+// set by the real possession change), teammates who are genuinely
+// sprinting forward — actual velocity toward the attacked goal —
+// get a chevron ahead of them. COUNTER only: the other tactics have
+// their own language (BALANCED lanes, press rings), and the away
+// team always plays BALANCED.
+function drawCounterArrows(ctx, state) {
+  if (state.phase !== 'play' || state.justWon <= 0 || !state.justWonTeam) return;
+  if (state.justWonTeam !== 'home' || state.tactic !== 'COUNTER') return;
+  const team = state.justWonTeam;
+  const dir = team === 'home' ? 1 : -1;
+  const col = team === 'home' ? '56,199,228' : '243,138,82';
+  const alpha = Math.min(1, state.justWon / 1.4) * 0.8;
+  ctx.fillStyle = `rgba(${col},${alpha})`;
+  for (const p of allPlayers(state)) {
+    if (p.team !== team || p.role === 'GK') continue;
+    if (state.ball.owner === p) continue;
+    if (p.vx * dir < 70) continue; // only real forward runs
+    const ax = p.x + dir * (PLAYER.r + 16);
+    const ay = p.y;
+    ctx.beginPath();
+    ctx.moveTo(ax + dir * 9, ay);
+    ctx.lineTo(ax - dir * 5, ay - 8);
+    ctx.lineTo(ax - dir * 1, ay);
+    ctx.lineTo(ax - dir * 5, ay + 8);
+    ctx.closePath();
+    ctx.fill();
+  }
 }
 
 // Pass in flight, part 1: the dashed path. Drawn BEFORE the players
@@ -850,12 +936,15 @@ function drawFullTime(ctx, state) {
     y += 38;
   }
   // Goal log: every goal with its classification, as it happened.
+  // The log area has room for exactly three text rows inside the
+  // panel — in a goal-fest the summary line takes the third row, so
+  // the text can never spill past the panel's bottom edge.
   const log = state.goalLog || [];
   if (log.length) {
     ctx.textAlign = 'center';
     let gy = y + 4;
-    const shown = log.slice(0, 3);
-    for (const g of log.length > 3 ? shown : log) {
+    const shown = log.length > 3 ? log.slice(0, 2) : log;
+    for (const g of shown) {
       const mm = `${Math.floor(g.at / 60)}:${String(g.at % 60).padStart(2, '0')}`;
       ctx.font = `15px ${FONT}`;
       ctx.fillStyle = g.team === 'home' ? COLOURS.home : COLOURS.away;
@@ -868,7 +957,7 @@ function drawFullTime(ctx, state) {
     if (log.length > 3) {
       ctx.font = `14px ${FONT}`;
       ctx.fillStyle = 'rgba(215,228,234,0.75)';
-      ctx.fillText(`+ ${log.length - 3} more goal${log.length - 3 > 1 ? 's' : ''}`, VIEW.W / 2, gy);
+      ctx.fillText(`+ ${log.length - 2} more goal${log.length - 2 > 1 ? 's' : ''}`, VIEW.W / 2, gy);
     }
   }
   for (const b of buttonRects('fulltime')) drawButton(ctx, b, b.id === 'rematch');
@@ -881,6 +970,8 @@ export function draw(ctx, state, ui) {
   drawPitch(ctx);
   drawGoals(ctx, state);
   drawPassPath(ctx, state);
+  drawPassLanes(ctx, state);
+  drawPressRings(ctx, state, state.elapsed);
   const players = allPlayers(state);
   // Draw away players first, then home, then the ball on top.
   for (const p of players.filter((p) => p.team === 'away')) {
@@ -892,6 +983,7 @@ export function draw(ctx, state, ui) {
   drawBall(ctx, state.ball);
   drawPassFx(ctx, state);
   drawGuides(ctx, state, ui);
+  drawCounterArrows(ctx, state);
   if (state.phase === 'goal') drawConfetti(ctx, state);
   if (ui.screen === 'game' || ui.screen === 'pause') {
     drawHUD(ctx, state, ui);

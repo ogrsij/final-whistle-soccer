@@ -37,7 +37,7 @@ export const TACTICS = {
     pressR: 0.7,
     pressDrain: 0.7,
     runForward: 1.6,
-    shootBias: 0.9,
+    shootBias: 1.0,
   },
 };
 

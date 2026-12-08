@@ -73,8 +73,8 @@ export const BALL = {
 export const AI = {
   thinkEvery: 0.12,     // seconds between AI decisions
   pressR: 190,           // how close a defender must be to press
-  shootR: 275,           // AI shoots inside this distance to goal
-  shootChance: 0.30,     // per decision tick when in range and lane is open
+  shootR: 288,           // AI shoots inside this distance to goal
+  shootChance: 0.35,     // per decision tick when in range and lane is open
   passChance: 0.22,      // per decision tick when pressed and a lane is open
   reaction: 0,           // away-team reaction handicap (seconds of delay)
   awaySpeed: 1.0,        // away team runs at full speed — even contest

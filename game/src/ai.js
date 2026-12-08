@@ -49,17 +49,18 @@ function segmentDist(px, py, ax, ay, bx, by) {
   return dist(px, py, ax + abx * t, ay + aby * t);
 }
 
-// Best pass target for the carrier: open, forward, roughly in the
-// direction the carrier is facing — and with a clear LANE: an opponent
-// standing on the passing line is what kills real passes, so targets
-// whose lane is patrolled are heavily penalised. Returns null if
-// nobody is sensible.
-export function bestPassTarget(state, carrier) {
+// Score every pass target for the carrier: open, forward, roughly
+// in the direction the carrier is facing — and with a clear LANE: an
+// opponent standing on the passing line is what kills real passes,
+// so targets whose lane is patrolled are heavily penalised.
+// Returns the candidates best-first. Shared by bestPassTarget (the
+// decision) and passLaneTargets (the BALANCED lane display in
+// render.js), so the lines on screen are the game's real options.
+function scorePassTargets(state, carrier) {
   const mates = teamOf(state, carrier.team).filter((m) => m !== carrier);
   const foes = opponentsOf(state, carrier.team);
   const dir = carrier.team === 'home' ? 1 : -1;
-  let best = null;
-  let bestScore = -Infinity;
+  const scored = [];
   for (const m of mates) {
     const d = dist(carrier.x, carrier.y, m.x, m.y);
     if (d < 40 || d > 620) continue;
@@ -79,12 +80,21 @@ export function bestPassTarget(state, carrier) {
       + Math.sin(carrier.facing) * (m.y - carrier.y);
     let score = open * 1.6 + forward * 0.9 + facing * 0.4 - d * 0.25;
     if (lane < 28) score -= (28 - lane) * 3.5;
-    if (score > bestScore) {
-      bestScore = score;
-      best = m;
-    }
+    scored.push({ m, score });
   }
-  return best;
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((s) => s.m);
+}
+
+// Best pass target for the carrier. Returns null if nobody is sensible.
+export function bestPassTarget(state, carrier) {
+  const ranked = scorePassTargets(state, carrier);
+  return ranked.length ? ranked[0] : null;
+}
+
+// The carrier's best few passing lanes, best first (for display).
+export function passLaneTargets(state, carrier, n = 3) {
+  return scorePassTargets(state, carrier).slice(0, n);
 }
 
 function moveToward(p, tx, ty, speedMul = 1) {
@@ -246,10 +256,12 @@ function decideCarrier(state, p, mods, rng) {
   }
   const pressed = nearest < 70;
   // Shoot when in range, lane is open, and the moment feels right.
-  // The carrier needs a touch to settle first — no instant rebound shots.
+  // The carrier needs a touch to settle first, but only a short one —
+  // a parried ball dropping in the box should be strikeable on the
+  // follow-up, not watched while the defence resets.
   // Aim at a corner of the mouth, not dead centre — the keeper covers
   // the middle well.
-  if (p.possessT > 0.6 && dGoal < AI.shootR * mods.shootBias && shotLaneOpen(state, p.x, p.y, goalX)) {
+  if (p.possessT > 0.4 && dGoal < AI.shootR * mods.shootBias && shotLaneOpen(state, p.x, p.y, goalX)) {
     const chance = AI.shootChance * (pressed ? 1.4 : 1) * (dGoal < 170 ? 1.3 : 0.8);
     if (rng.chance(Math.min(0.9, chance))) {
       const aim = (rng.chance(0.5) ? 1 : -1) * rng.range(18, 44);

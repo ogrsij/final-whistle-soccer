@@ -51,30 +51,101 @@ export function buildShot(name, seed) {
       return { state, screen: 'title' };
     }
     case 'play': {
+      // Kickoff resolves, then ~35s of genuine play. Prefer a frame
+      // where the home team has the ball, so the BALANCED pass lanes
+      // are on show; fall back to the first run if none qualifies.
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const state = createMatch(s + attempt * 31);
+        simulateSeconds(state, 1.2, s);
+        simulateSeconds(state, 35, s);
+        // If a goal celebration / restart is in progress, advance to
+        // open play so the cover shows the ball live.
+        advanceToPlay(state, s);
+        if (state.phase === 'play' && state.ball.owner
+          && state.ball.owner.team === 'home') {
+          return { state, screen: 'game' };
+        }
+        if (attempt === 11) return { state, screen: 'game' };
+      }
       const state = createMatch(s);
-      // Kickoff resolves, then ~35s of genuine play.
-      simulateSeconds(state, 1.2, s);
-      simulateSeconds(state, 35, s);
-      // If a goal celebration / restart is in progress, advance to open
-      // play so the cover shows the ball live.
-      advanceToPlay(state, s);
+      simulateSeconds(state, 36.2, s);
       return { state, screen: 'game' };
     }
     case 'tactics': {
+      // HIGH PRESS with a home pass genuinely in flight: sim until
+      // the dashed path and receiver ring are live, so the frame
+      // shows tactics and combination play, not a posed dribble.
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const state = createMatch(s + attempt * 53);
+        state.tactic = 'HIGH_PRESS';
+        const found = simulateUntil(
+          state,
+          (st) => st.phase === 'play' && st.elapsed > 6
+            && st.pendingPass && st.pendingPass.team === 'home' && !st.ball.owner,
+          75,
+        );
+        if (found) return { state, screen: 'game' };
+      }
+      // Fallback: force a pass through the real pass path. The input
+      // only acts on the controlled player, so hand control to the
+      // carrier first (possession changes do exactly this live).
       const state = createMatch(s);
       state.tactic = 'HIGH_PRESS';
       simulateSeconds(state, 1.2, s);
       simulateSeconds(state, 20, s);
       advanceToPlay(state, s);
-      // If no pass is in flight right now, force one through the real
-      // pass path so the guide arrow is visible.
       if (!state.pendingPass && state.ball.owner && state.ball.owner.team === 'home') {
-        // Nudge the carrier's pass cooldown and trigger a pass via update.
+        state.controlled = state.ball.owner;
         state.ball.owner.passCd = 0;
         const input = autoInput(state, state.rng);
         input.pass = true;
+        input.shoot = null;
         update(state, input, SHOT_DT);
       }
+      return { state, screen: 'game' };
+    }
+    case 'press': {
+      // HIGH PRESS in action: sim until a genuine press is on — at
+      // least two players flagged pressing by the real AI decisions —
+      // so the press rings show around a live carrier.
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const state = createMatch(s + attempt * 77);
+        state.tactic = 'HIGH_PRESS';
+        const found = simulateUntil(
+          state,
+          (st) => st.phase === 'play' && st.elapsed > 20
+            && st.home.concat(st.away).filter((p) => p.pressing).length >= 2
+            && st.ball.owner,
+          90,
+        );
+        if (found) return { state, screen: 'game' };
+      }
+      const state = createMatch(s);
+      state.tactic = 'HIGH_PRESS';
+      simulateSeconds(state, 21.2, s);
+      advanceToPlay(state, s);
+      return { state, screen: 'game' };
+    }
+    case 'counter': {
+      // COUNTER break: sim until the home team has just won the ball
+      // and a teammate is genuinely sprinting forward (real velocity),
+      // so the counter-run arrows show.
+      for (let attempt = 0; attempt < 24; attempt++) {
+        const state = createMatch(s + attempt * 77);
+        state.tactic = 'COUNTER';
+        const found = simulateUntil(
+          state,
+          (st) => st.phase === 'play' && st.elapsed > 20 && st.justWon > 0.9
+            && st.justWonTeam === 'home'
+            && st.home.filter((p) => p.role !== 'GK' && st.ball.owner !== p && p.vx > 70).length >= 2,
+          90,
+        );
+        if (found) return { state, screen: 'game' };
+      }
+      const state = createMatch(s);
+      state.tactic = 'COUNTER';
+      simulateSeconds(state, 21.2, s);
+      advanceToPlay(state, s);
       return { state, screen: 'game' };
     }
     case 'goal': {

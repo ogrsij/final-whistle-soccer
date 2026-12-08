@@ -19,15 +19,17 @@ import { createRng } from './rng.js';
 // 3 LIGHTNING COUNTER — scored within 8s of winning the ball in own half.
 // 4 SOLO MAGIC — the scorer beat 2+ defenders on the dribble.
 // 5 LONG-RANGE SCREAMER — shot from outside the box / long distance.
-// Fallbacks stay honest: one pass alone is never a masterclass —
-// 1+ dribble beats → SOLO MAGIC, a long shot → LONG-RANGE, a genuine
-// 2-pass build-up → TEAM MASTERCLASS, otherwise SOLO MAGIC.
+// Fallbacks stay honest: TEAM MASTERCLASS has no fallback — fewer
+// than 3 passes is never a masterclass. 1+ dribble beats → SOLO
+// MAGIC, a long shot → LONG-RANGE, otherwise a plain, well-taken
+// goal is a CLEAN FINISH.
 export const GOAL_CLASSES = {
   CLUTCH: 'CLUTCH FINISH',
   MASTERCLASS: 'TEAM MASTERCLASS',
   COUNTER: 'LIGHTNING COUNTER',
   SOLO: 'SOLO MAGIC',
   LONG: 'LONG-RANGE SCREAMER',
+  CLEAN: 'CLEAN FINISH',
 };
 
 export function createMatch(seed, opts = {}) {
@@ -85,7 +87,7 @@ function setupKickoff(state, team, fresh = false) {
       : Math.min(PLAYER.staminaMax, p.stamina + 12);
     p.tackleCd = 0; p.passCd = 0; p.shootCd = 0;
     p.decision = null; p.thinkT = 0;
-    p.beaten = false; p.gkDive = 0;
+    p.beaten = false; p.beatClose = false; p.gkDive = 0;
     p.possessT = 0;
     // Nobody may start a kickoff in the opponents' half: clamp every
     // player to their own side of the centre line.
@@ -105,7 +107,12 @@ function setupKickoff(state, team, fresh = false) {
   state.ball.owner = kicker;
   state.ball.lastTouch = team;
   state.kickoffTeam = team;
-  state.controlled = kicker;
+  // The human's controlled player is ALWAYS a home player: on a CPU
+  // kickoff the selection ring goes to the home FW, never to the CPU
+  // kicker who happens to be standing on the centre spot.
+  state.controlled = kicker.team === 'home'
+    ? kicker
+    : teamOf(state, 'home').find((p) => p.role === 'FW');
   // A kickoff starts a fresh attacking sequence for the kicking team.
   state.buildUp = { team, passes: 0, wonAt: state.elapsed, wonInOwnHalf: false, beats: 0 };
   state.regain = null;
@@ -127,11 +134,22 @@ function ownHalfOf(state, p) {
 }
 
 function setPossession(state, p) {
-  const prevTeam = state.ball.owner ? state.ball.owner.team : null;
+  const prevOwner = state.ball.owner;
+  const prevTeam = prevOwner ? prevOwner.team : null;
+  // How long the ball had been travelling BEFORE this touch resets
+  // the clock. The completed-pass window below must judge this saved
+  // value — judging state.ball.free after the reset would compare 0
+  // against the window and always pass.
+  const freeBefore = state.ball.free;
   state.ball.owner = p;
   state.ball.free = 0;
   state.ball.lastTouch = p.team;
   p.possessT = 0;
+  // A new carrier starts a new dribble: any defender "closed on" by
+  // the previous carrier is no longer mid-beat.
+  if (prevOwner && prevOwner !== p) {
+    for (const q of allPlayers(state)) q.beatClose = false;
+  }
   // An opponent collecting the ball ends the pass: it was cut out,
   // and a teammate winning the SECOND ball does not retroactively
   // complete it.
@@ -144,7 +162,7 @@ function setPossession(state, p) {
   // still travelling from the kick (free <= 1.1s). A teammate walking
   // onto a dead loose ball later is a recovery, not a completed pass.
   if (state.pendingPass && p.team === state.pendingPass.team
-    && (state.pendingPass.to === p || state.ball.free <= 1.1)) {
+    && (state.pendingPass.to === p || freeBefore <= 1.1)) {
     state.stats[p.team].passesOk += 1;
     if (state.buildUp && p.team === state.buildUp.team) {
       state.buildUp.passes += 1;
@@ -196,7 +214,7 @@ function commitRegain(state) {
   state.buildUp = { team: r.team, passes: r.passes, wonAt: r.at, wonInOwnHalf: r.ownHalf, beats: r.beats };
   state.regain = null;
   state.regainHold = 0;
-  for (const q of allPlayers(state)) q.beaten = false;
+  for (const q of allPlayers(state)) { q.beaten = false; q.beatClose = false; }
 }
 
 function nearestToBall(state, team) {
@@ -276,8 +294,8 @@ function applyShoot(state, p, angle, power) {
   for (const f of opponentsOf(state, p.team)) {
     if (Math.hypot(f.x - p.x, f.y - p.y) < 60) pressure += 1;
   }
-  const spread = (0.045 + dGoal * 0.00012 + pressure * 0.045
-    + (power / BALL.shootMax) * 0.05) * accuracyFactor(p)
+  const spread = (0.040 + dGoal * 0.00010 + pressure * 0.045
+    + (power / BALL.shootMax) * 0.042) * accuracyFactor(p)
     * (p.team === 'away' ? AI.awayError : 1);
   const finalAngle = angle + state.rng.jitter(spread);
   const finalPower = Math.max(BALL.shootMin, Math.min(BALL.shootMax, power));
@@ -324,9 +342,27 @@ function applyTackle(state, p) {
 
 // ---------- goals ----------
 
-function classifyGoal(state, scoringTeam) {
-  const b = state.buildUp || { passes: 0, wonAt: 0, wonInOwnHalf: false, beats: 0 };
-  const s = state.lastShot;
+export function classifyGoal(state, scoringTeam) {
+  // Only the SCORING team's own sequence may classify their goal.
+  // The live buildUp can still belong to the opponents (their attack
+  // was broken up seconds ago), and lastShot can be a stale record of
+  // the other team's last effort — neither may leak into this label.
+  // A still-unproven regain BY the scoring team is their freshest
+  // sequence, so it takes precedence when it is theirs.
+  let b = { passes: 0, wonAt: 0, wonInOwnHalf: false, beats: 0 };
+  if (state.regain && state.regain.team === scoringTeam) {
+    b = {
+      passes: state.regain.passes,
+      wonAt: state.regain.at,
+      wonInOwnHalf: state.regain.ownHalf,
+      beats: state.regain.beats,
+    };
+  } else if (state.buildUp && state.buildUp.team === scoringTeam) {
+    b = state.buildUp;
+  }
+  const s = state.lastShot && state.lastShot.team === scoringTeam
+    ? state.lastShot
+    : null;
   const final30 = state.timeLeft <= 30;
   // IMPORTANT: scoreGoal classifies BEFORE incrementing the score, so
   // the scores seen here are pre-goal. Level scores at 120s+ means this
@@ -341,10 +377,11 @@ function classifyGoal(state, scoringTeam) {
   if (b.beats >= 2) return GOAL_CLASSES.SOLO;
   if (s && s.dist > 230) return GOAL_CLASSES.LONG;
   // Fallbacks: keep the label honest about what actually happened.
+  // TEAM MASTERCLASS has NO fallback — 2 passes is a good goal, not
+  // a masterclass. A plain, well-taken finish is a CLEAN FINISH.
   if (b.beats >= 1) return GOAL_CLASSES.SOLO;
   if (s && s.dist > 180) return GOAL_CLASSES.LONG;
-  if (b.passes >= 2) return GOAL_CLASSES.MASTERCLASS;
-  return GOAL_CLASSES.SOLO;
+  return GOAL_CLASSES.CLEAN;
 }
 
 export function scoreGoal(state, scoringTeam, scorer) {
@@ -387,6 +424,14 @@ function startRestart(state, kind, team, x, y) {
   if (!taker) taker = teamOf(state, team)[0];
   state.restart = { kind, team, x, y, timer: TIMING.restart, taker };
   state.pendingPass = null; // a dead ball ends any pass in flight
+  // The ball is dead: take it off the carrier's feet (a dribble-out
+  // now reaches here with an owner) and place it on the spot for the
+  // whole pause, not just at the moment play resumes.
+  state.ball.owner = null;
+  state.ball.x = x;
+  state.ball.y = y;
+  state.ball.vx = 0;
+  state.ball.vy = 0;
   state.phase = 'kickoff';
   state.phaseT = 0;
 }
@@ -415,11 +460,13 @@ function handleOutOfBounds(state, status) {
   const last = b.lastTouch || 'home';
   const cy = goalCentreY();
   if (status === 'goal-home') {
-    scoreGoal(state, 'away', state.lastShot && state.lastShot.team === 'away' ? state.ball.owner : null);
+    // Scorer: the carrier himself if he dribbled it in; a loose-ball
+    // deflection or own goal carries no scorer id.
+    scoreGoal(state, 'away', b.owner && b.owner.team === 'away' ? b.owner : null);
     return;
   }
   if (status === 'goal-away') {
-    scoreGoal(state, 'home', null);
+    scoreGoal(state, 'home', b.owner && b.owner.team === 'home' ? b.owner : null);
     return;
   }
   if (status === 'out-top' || status === 'out-bottom') {
@@ -640,18 +687,40 @@ export function update(state, input, dt) {
   const b = state.ball;
   if (b.owner) {
     b.owner.possessT += dt;
-    // Dribbler-beats tracking: a defender the carrier runs past.
-    // Credited to whichever sequence the carrier belongs to.
+    // Dribbler-beats tracking. Closing in on a defender is NOT a
+    // beat — it only ARMS the encounter (f.beatClose). (The arm
+    // radius is 36px, not the old 24px proximity test: body
+    // separation keeps players ~30px apart, so a 24px trigger could
+    // almost never fire at all.) The beat counts when the carrier
+    // then gets PAST him: the defender ends up behind the carrier's
+    // line of travel while the carrier still has the ball. If the
+    // encounter instead dissolves (the carrier checks back, is
+    // shepherded wide, loses the ball), no beat is recorded.
+    // Credited to the carrier's sequence.
     if (state.phase === 'play') {
-      for (const f of opponentsOf(state, b.owner.team)) {
-        if (f.role === 'GK') continue;
-        if (!f.beaten && Math.hypot(f.x - b.owner.x, f.y - b.owner.y) < 24) {
+      const carrier = b.owner;
+      const spd = Math.hypot(carrier.vx, carrier.vy);
+      const ux = spd > 40 ? carrier.vx / spd : Math.cos(carrier.facing);
+      const uy = spd > 40 ? carrier.vy / spd : Math.sin(carrier.facing);
+      for (const f of opponentsOf(state, carrier.team)) {
+        if (f.role === 'GK' || f.beaten) continue;
+        const dx = f.x - carrier.x;
+        const dy = f.y - carrier.y;
+        const d = Math.hypot(dx, dy);
+        if (f.beatClose && dx * ux + dy * uy < -6) {
+          // Armed, and now behind the carrier's line of travel
+          // while he still has the ball: a genuine beat.
           f.beaten = true;
-          if (state.buildUp && b.owner.team === state.buildUp.team) {
+          f.beatClose = false;
+          if (state.buildUp && carrier.team === state.buildUp.team) {
             state.buildUp.beats += 1;
-          } else if (state.regain && b.owner.team === state.regain.team) {
+          } else if (state.regain && carrier.team === state.regain.team) {
             state.regain.beats += 1;
           }
+        } else if (d < 36) {
+          f.beatClose = true;
+        } else if (d > 64) {
+          f.beatClose = false;
         }
       }
     }
@@ -659,6 +728,8 @@ export function update(state, input, dt) {
   } else {
     updateBall(b, effDt);
     b.free += effDt;
+    // A loose ball ends every dribble encounter in progress.
+    for (const p of players) p.beatClose = false;
     // A pass that runs out of legs and stops dead before reaching
     // anyone has failed — whoever walks onto it is recovering a loose
     // ball, not completing the pass.
@@ -726,11 +797,14 @@ export function update(state, input, dt) {
           setPossession(state, trapper);
         }
       } else if (saver && (!blocker || saveD <= blockD)) {
-        // GK save: ball is flying at goal — parry it hard and wide so
-        // it does not drop at the attacker's feet.
+        // GK save: parry it wide — but not every parry clears the
+        // danger completely. A strong parry still leaves the area;
+        // a softer one drops into the box, where the follow-up is a
+        // genuine contest. The keeper's positioning and reactions
+        // are unchanged; only the rebound is less sterile.
         const away = saver.team === 'home' ? 1 : -1;
-        const ang = (away > 0 ? 0 : Math.PI) + (b.y > goalCentreY() ? 1.0 : -1.0);
-        kick(b, ang, Math.max(330, speed * 0.6));
+        const ang = (away > 0 ? 0 : Math.PI) + (b.y > goalCentreY() ? 0.9 : -0.9);
+        kick(b, ang, Math.max(300, speed * 0.55));
         b.lastTouch = saver.team;
         state.events.push({ type: 'save' });
         saver.gkDive = 0.4;
@@ -753,8 +827,12 @@ export function update(state, input, dt) {
     }
   }
 
-  // Out of bounds / goals — only in open play.
-  if (state.phase === 'play' && !b.owner) {
+  // Out of bounds / goals — in open play, whether the ball is loose
+  // or being dribbled: a carrier who runs the ball over the line has
+  // put it out just the same. (The one exception is a keeper who has
+  // just collected the ball on his own line — that is a save, not a
+  // dribble, and his feet may be over the line as he gathers it.)
+  if (state.phase === 'play' && !(b.owner && b.owner.role === 'GK')) {
     const status = ballOutStatus(b);
     if (status) handleOutOfBounds(state, status);
   }
