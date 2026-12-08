@@ -9,6 +9,7 @@ import { draw, buttonRects } from './render.js';
 import { Input } from './input.js';
 import { Sound } from './audio.js';
 import { buildShot } from './shots.js';
+import { tacticOf } from './tactics.js';
 
 const DT = 1 / 60;
 
@@ -40,13 +41,28 @@ function boot() {
     screen = 'title';
   }
 
+  // Tactic-change toast: set on a 1/2/3 keypress, fades over ~1.6s.
+  let toastText = '';
+  let toastT = 0;
+
   const ui = {
     get screen() { return screen; },
     get muted() { return sound.muted; },
+    get toast() {
+      return toastT > 0 ? { text: toastText, alpha: Math.min(1, toastT / 0.35) } : null;
+    },
     shootHold: 0,
     mouseX: 0,
     mouseY: 0,
   };
+
+  function setTactic(name) {
+    if (state.tactic === name) return;
+    state.tactic = name;
+    const t = tacticOf(name);
+    toastText = `TACTIC — ${t.label}`;
+    toastT = 1.6;
+  }
 
   function startMatch(seed) {
     state = createMatch(seed ?? Math.floor(Math.random() * 1000000000));
@@ -116,6 +132,7 @@ function boot() {
       draw(ctx, state, ui);
       return;
     }
+    if (toastT > 0) toastT = Math.max(0, toastT - elapsed / 1000);
     acc += elapsed / 1000;
     let steps = 0;
     while (acc >= DT && steps < 5) {
@@ -125,9 +142,9 @@ function boot() {
       if (input.wasPressed('KeyM')) {
         sound.setMuted(!sound.muted);
       }
-      if (input.wasPressed('Digit1')) state.tactic = 'BALANCED';
-      if (input.wasPressed('Digit2')) state.tactic = 'HIGH_PRESS';
-      if (input.wasPressed('Digit3')) state.tactic = 'COUNTER';
+      if (input.wasPressed('Digit1')) setTactic('BALANCED');
+      if (input.wasPressed('Digit2')) setTactic('HIGH_PRESS');
+      if (input.wasPressed('Digit3')) setTactic('COUNTER');
       if (input.wasPressed('Escape')) {
         if (screen === 'game') { screen = 'pause'; sound.click(); }
         else if (screen === 'pause') { screen = 'game'; sound.click(); }

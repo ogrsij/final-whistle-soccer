@@ -40,8 +40,20 @@ export function shotLaneOpen(state, x, y, goalX) {
   return true;
 }
 
+// How close does point (px,py) come to the segment (ax,ay)-(bx,by)?
+function segmentDist(px, py, ax, ay, bx, by) {
+  const abx = bx - ax, aby = by - ay;
+  const len2 = abx * abx + aby * aby;
+  let t = len2 > 0 ? ((px - ax) * abx + (py - ay) * aby) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return dist(px, py, ax + abx * t, ay + aby * t);
+}
+
 // Best pass target for the carrier: open, forward, roughly in the
-// direction the carrier is facing. Returns null if nobody is sensible.
+// direction the carrier is facing — and with a clear LANE: an opponent
+// standing on the passing line is what kills real passes, so targets
+// whose lane is patrolled are heavily penalised. Returns null if
+// nobody is sensible.
 export function bestPassTarget(state, carrier) {
   const mates = teamOf(state, carrier.team).filter((m) => m !== carrier);
   const foes = opponentsOf(state, carrier.team);
@@ -53,12 +65,20 @@ export function bestPassTarget(state, carrier) {
     if (d < 40 || d > 620) continue;
     // Openness: distance to the nearest opponent.
     let open = Infinity;
-    for (const f of foes) open = Math.min(open, dist(m.x, m.y, f.x, f.y));
+    // Lane clearance: the closest an opponent gets to the pass line.
+    let lane = Infinity;
+    for (const f of foes) {
+      open = Math.min(open, dist(m.x, m.y, f.x, f.y));
+      if (f.role !== 'GK') {
+        lane = Math.min(lane, segmentDist(f.x, f.y, carrier.x, carrier.y, m.x, m.y));
+      }
+    }
     // Forward progress matters, but not at the cost of a closed lane.
     const forward = (m.x - carrier.x) * dir;
     const facing = Math.cos(carrier.facing) * (m.x - carrier.x)
       + Math.sin(carrier.facing) * (m.y - carrier.y);
-    const score = open * 1.6 + forward * 0.9 + facing * 0.4 - d * 0.25;
+    let score = open * 1.6 + forward * 0.9 + facing * 0.4 - d * 0.25;
+    if (lane < 28) score -= (28 - lane) * 3.5;
     if (score > bestScore) {
       bestScore = score;
       best = m;
@@ -76,6 +96,15 @@ function moveToward(p, tx, ty, speedMul = 1) {
   return { mx: n.x * mul, my: n.y * mul, dash: false, arrive: false };
 }
 
+// Where will this loose ball have slowed enough to trap?
+function trapPoint(ball) {
+  const s0 = Math.hypot(ball.vx, ball.vy);
+  if (s0 <= BALL.trapSpeed) return { x: ball.x, y: ball.y };
+  const tTrap = Math.log(s0 / BALL.trapSpeed) / BALL.friction;
+  const k = (1 - Math.exp(-BALL.friction * tTrap)) / BALL.friction;
+  return { x: ball.x + ball.vx * k, y: ball.y + ball.vy * k };
+}
+
 function decideLooseBall(state, p, rng) {
   const ball = state.ball;
   const myTeam = teamOf(state, p.team);
@@ -90,6 +119,14 @@ function decideLooseBall(state, p, rng) {
       if (d < best) { best = d; nearest = m; }
     }
     chase = nearest === p;
+  }
+  if (chase && state.pendingPass && p.team !== state.pendingPass.team) {
+    // Opponents cannot react to every pass in flight: unless the ball
+    // is coming down close to them, they hold their shape instead of
+    // teleport-chasing the receiver's ball. Interceptions still happen
+    // when a pass is played into a patrolled area.
+    const tp = trapPoint(ball);
+    if (dist(p.x, p.y, tp.x, tp.y) > 140) chase = false;
   }
   if (!chase && p.role === 'GK') {
     chase = dist(p.x, p.y, ball.x, ball.y) < 130;
@@ -194,6 +231,11 @@ export function decide(state, p, dt, rng) {
 
 function decideCarrier(state, p, mods, rng) {
   const ball = state.ball;
+  // Just after a kickoff the taker settles: hold position briefly
+  // instead of instantly playing the ball into the centre scrum.
+  if (state.kickoffGrace > 0) {
+    return { mx: 0, my: 0, dash: false, wantPass: false, wantShoot: false, wantTackle: false };
+  }
   const goalX = attackGoalX(p.team);
   const cy = goalCentreY();
   const dGoal = dist(p.x, p.y, goalX, cy);
@@ -259,23 +301,35 @@ function decideSupport(state, p, mods, rng) {
 function decideDefend(state, p, foes, mods, rng) {
   const ball = state.ball;
   const myTeam = teamOf(state, p.team);
-  // Who on our team is closest to the ball (excluding GK)?
-  let presser = null;
-  let best = Infinity;
-  for (const m of myTeam) {
-    if (m.role === 'GK') continue;
-    const d = dist(m.x, m.y, ball.x, ball.y);
-    if (d < best) { best = d; presser = m; }
-  }
+  // Rank our outfield players by distance to the ball.
+  const ranked = myTeam
+    .filter((m) => m.role !== 'GK')
+    .map((m) => ({ m, d: dist(m.x, m.y, ball.x, ball.y) }))
+    .sort((a, b) => a.d - b.d);
+  const myRank = ranked.findIndex((r) => r.m === p);
+  const myDist = myRank >= 0 ? ranked[myRank].d : Infinity;
+  // The tactic's pressR genuinely decides who engages: the nearest
+  // defender presses only inside the press radius (BALANCED 190,
+  // HIGH PRESS ~300, COUNTER ~135). HIGH PRESS also sends the
+  // second-nearest defender, so pressure arrives in numbers — at the
+  // stamina cost tactics.pressDrain applies in match.js.
   const pressR = AI.pressR * mods.pressR;
-  if (presser === p && best < 420) {
-    // Press the carrier / chase the loose ball.
+  // Box protection overrides the press radius: when the carrier is
+  // threatening our goal, the nearest defender steps out to meet him
+  // even from beyond pressR — a defence that never engages at its own
+  // box edge just watches the carrier circulate in front of it.
+  const myGoalX = p.team === 'home' ? PITCH.x : PITCH.x + PITCH.w;
+  const ballThreat = dist(ball.x, ball.y, myGoalX, goalCentreY()) < 430;
+  const isPresser = myRank === 0 && (myDist < pressR || (ballThreat && myDist < 330));
+  const isSecondPresser = mods.pressR > 1.2 && myRank === 1 && myDist < pressR * 0.8;
+  if (isPresser || isSecondPresser) {
+    // Press the carrier.
     const m = moveToward(p, ball.x, ball.y, 1);
-    const dash = best > 90 && p.stamina > 35;
+    const dash = myDist > 90 && p.stamina > 35;
     const tackle = ball.owner && ball.owner.team !== p.team
       && dist(p.x, p.y, ball.owner.x, ball.owner.y) < PLAYER.tackleR
       && p.tackleCd <= 0;
-    return { ...m, dash, wantPass: false, wantShoot: false, wantTackle: !!tackle };
+    return { ...m, dash, pressing: true, wantPass: false, wantShoot: false, wantTackle: !!tackle };
   }
   // Everyone else: hold shape, shifted toward our own goal, and shade
   // toward the nearest opponent to cut the passing lane.

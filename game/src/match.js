@@ -3,20 +3,25 @@
 // passes, shots, tackles, goal classification. No drawing, no input
 // devices — update() takes a plain input object so Node can drive it.
 
-import { AI, BALL, BOX, GOAL, MATCH_SECONDS, PITCH, PLAYER, TIMING } from './config.js';
+import { AI, BALL, GOAL, MATCH_SECONDS, PITCH, PLAYER, SIX, TIMING } from './config.js';
 import { ballOutStatus, ballSpeed, createBall, kick, placeOwnedBall, updateBall } from './ball.js';
 import { allPlayers, createTeams, opponentsOf, speedFactor, teamOf, updateStamina, accuracyFactor } from './players.js';
 import { bestPassTarget, decide, shotLaneOpen } from './ai.js';
 import { attackGoalX, goalCentreY } from './config.js';
+import { tacticOf, AWAY_TACTIC } from './tactics.js';
 import { createRng } from './rng.js';
 
 // Goal classification priority (documented, applied in order):
-// 1 CLUTCH FINISH — goal in the final 30s, or a late go-ahead goal.
+// 1 CLUTCH FINISH — goal in the final 30s, or a late go-ahead goal
+//   (scores level before the goal, 120s+ played — judged on the
+//   PRE-goal score; see scoreGoal).
 // 2 TEAM MASTERCLASS — 3+ passes in the build-up.
 // 3 LIGHTNING COUNTER — scored within 8s of winning the ball in own half.
 // 4 SOLO MAGIC — the scorer beat 2+ defenders on the dribble.
 // 5 LONG-RANGE SCREAMER — shot from outside the box / long distance.
-// Fallback: TEAM MASTERCLASS if any pass, else SOLO MAGIC.
+// Fallbacks stay honest: one pass alone is never a masterclass —
+// 1+ dribble beats → SOLO MAGIC, a long shot → LONG-RANGE, a genuine
+// 2-pass build-up → TEAM MASTERCLASS, otherwise SOLO MAGIC.
 export const GOAL_CLASSES = {
   CLUTCH: 'CLUTCH FINISH',
   MASTERCLASS: 'TEAM MASTERCLASS',
@@ -52,27 +57,48 @@ export function createMatch(seed, opts = {}) {
     justWon: 0,            // seconds since a team won the ball (counter runs)
     justWonTeam: null,
     goalInfo: null,        // {team, classification, scorer}
+    goalLog: [],           // [{team, classification, at}] for FULL TIME
+    passFx: null,          // {x, y, t} brief ring when a pass lands
     restart: null,         // {kind, team, x, y, timer}
     events: [],            // drained by main.js for audio
     winner: null,          // 'home' | 'away' | 'draw'
     kickoffTeam: 'home',
+    kickoffGrace: 0,       // seconds the kickoff taker holds the ball
   };
-  setupKickoff(state, 'home');
+  setupKickoff(state, 'home', true);
   return state;
 }
 
-function setupKickoff(state, team) {
+// fresh=true only for the opening kickoff: full stamina. After a goal,
+// players get a breather (+12), not a full reset — only the first
+// kickoff of the match starts everyone at 100.
+function setupKickoff(state, team, fresh = false) {
   const { home, away } = state;
+  const centreX = PITCH.x + PITCH.w / 2;
+  const centreY = PITCH.y + PITCH.h / 2;
   for (const p of home.concat(away)) {
     p.x = p.homeX;
     p.y = p.homeY;
     p.vx = 0; p.vy = 0;
-    p.stamina = PLAYER.staminaMax;
+    p.stamina = fresh
+      ? PLAYER.staminaMax
+      : Math.min(PLAYER.staminaMax, p.stamina + 12);
     p.tackleCd = 0; p.passCd = 0; p.shootCd = 0;
     p.decision = null; p.thinkT = 0;
     p.beaten = false; p.gkDive = 0;
+    p.possessT = 0;
+    // Nobody may start a kickoff in the opponents' half: clamp every
+    // player to their own side of the centre line.
+    if (p.team === 'home') p.x = Math.min(p.x, centreX - 26);
+    else p.x = Math.max(p.x, centreX + 26);
   }
   const kicker = teamOf(state, team).find((p) => p.role === 'FW');
+  // The kicker stands on the centre spot, just behind the ball on his
+  // own side of the line.
+  const dir = team === 'home' ? 1 : -1;
+  kicker.x = centreX - dir * (BALL.dribbleGap + 2);
+  kicker.y = centreY;
+  kicker.facing = dir > 0 ? 0 : Math.PI;
   state.ball.x = PITCH.x + PITCH.w / 2;
   state.ball.y = PITCH.y + PITCH.h / 2;
   state.ball.vx = 0; state.ball.vy = 0;
@@ -88,6 +114,9 @@ function setupKickoff(state, team) {
   state.phase = 'kickoff';
   state.phaseT = 0;
   state.restart = null;
+  // Brief grace after a kickoff: the taker settles on the ball before
+  // the AI will play it — no instant kickoff pass into the scrum.
+  state.kickoffGrace = 0.8;
 }
 
 // ---------- possession ----------
@@ -103,8 +132,19 @@ function setPossession(state, p) {
   state.ball.free = 0;
   state.ball.lastTouch = p.team;
   p.possessT = 0;
-  // Completed pass? Credit the sequence the passer belongs to.
-  if (state.pendingPass && state.pendingPass.to === p) {
+  // An opponent collecting the ball ends the pass: it was cut out,
+  // and a teammate winning the SECOND ball does not retroactively
+  // complete it.
+  if (state.pendingPass && p.team !== state.pendingPass.team) {
+    state.pendingPass = null;
+  }
+  // Completed pass? Credit the sequence the passer belongs to. The
+  // intended receiver landing it is the normal case; a pass collected
+  // by a DIFFERENT teammate also counts — but only while the ball is
+  // still travelling from the kick (free <= 1.1s). A teammate walking
+  // onto a dead loose ball later is a recovery, not a completed pass.
+  if (state.pendingPass && p.team === state.pendingPass.team
+    && (state.pendingPass.to === p || state.ball.free <= 1.1)) {
     state.stats[p.team].passesOk += 1;
     if (state.buildUp && p.team === state.buildUp.team) {
       state.buildUp.passes += 1;
@@ -114,6 +154,8 @@ function setPossession(state, p) {
       commitRegain(state);
     }
     state.pendingPass = null;
+    // Brief visual confirmation where the pass landed.
+    state.passFx = { x: p.x, y: p.y, t: 0.55 };
   }
   if (prevTeam === p.team) return;
   // A quick regain flashes the counter-attack runs even before the
@@ -169,9 +211,17 @@ function nearestToBall(state, team) {
 }
 
 function switchControlled(state) {
-  // Q: switch to the home outfield player nearest the ball.
-  const next = nearestToBall(state, 'home');
-  if (next) state.controlled = next;
+  // Q: cycle through the home outfield players in order of distance to
+  // the ball. If the nearest player is already controlled, Q moves on
+  // to the next-nearest — it always lands on a different, useful player
+  // instead of re-selecting the one you already have.
+  const cands = teamOf(state, 'home')
+    .filter((p) => p.role !== 'GK')
+    .sort((a, b) => Math.hypot(a.x - state.ball.x, a.y - state.ball.y)
+      - Math.hypot(b.x - state.ball.x, b.y - state.ball.y));
+  if (!cands.length) return;
+  const i = cands.indexOf(state.controlled);
+  state.controlled = cands[(i + 1) % cands.length];
 }
 
 // ---------- actions ----------
@@ -189,8 +239,15 @@ function applyPass(state, p) {
   const tx = target.x + target.vx * flight;
   const ty = target.y + target.vy * flight;
   const ang = Math.atan2(ty - p.y, tx - p.x);
-  const err = (state.rng.jitter(0.05)) * accuracyFactor(p);
-  const power = Math.min(BALL.passMax, 360 + d * 0.45);
+  // Longer passes are harder to place: the angular error grows with
+  // distance, so a long ball can drift off the receiver's run where a
+  // defender collects it.
+  const err = (state.rng.jitter(0.035 + d * 0.00007)) * accuracyFactor(p);
+  // Power by distance: under exponential friction the ball's speed
+  // after travelling d px is (power - friction * d), so choose power
+  // to arrive at the receiver briskly (~265 px/s): firm enough that a
+  // defender can step in and cut it out, controlled enough to trap.
+  const power = Math.min(BALL.passMax, 265 + BALL.friction * d + 40);
   kick(state.ball, ang + err, power);
   state.ball.lastTouch = p.team;
   state.pendingPass = { to: target, team: p.team, t: 0 };
@@ -271,21 +328,31 @@ function classifyGoal(state, scoringTeam) {
   const b = state.buildUp || { passes: 0, wonAt: 0, wonInOwnHalf: false, beats: 0 };
   const s = state.lastShot;
   const final30 = state.timeLeft <= 30;
+  // IMPORTANT: scoreGoal classifies BEFORE incrementing the score, so
+  // the scores seen here are pre-goal. Level scores at 120s+ means this
+  // goal puts the scorer ahead — a late go-ahead goal. (Judging after
+  // the increment, as before, fired CLUTCH on late EQUALISERS instead.)
+  const other = scoringTeam === 'home' ? 'away' : 'home';
   const goAheadLate = state.elapsed >= 120
-    && state.score[scoringTeam] === state.score[scoringTeam === 'home' ? 'away' : 'home'];
+    && state.score[scoringTeam] === state.score[other];
   if (final30 || goAheadLate) return GOAL_CLASSES.CLUTCH;
   if (b.passes >= 3) return GOAL_CLASSES.MASTERCLASS;
   if (b.wonInOwnHalf && state.elapsed - b.wonAt <= 8) return GOAL_CLASSES.COUNTER;
   if (b.beats >= 2) return GOAL_CLASSES.SOLO;
   if (s && s.dist > 230) return GOAL_CLASSES.LONG;
-  if (b.passes >= 1) return GOAL_CLASSES.MASTERCLASS;
+  // Fallbacks: keep the label honest about what actually happened.
+  if (b.beats >= 1) return GOAL_CLASSES.SOLO;
+  if (s && s.dist > 180) return GOAL_CLASSES.LONG;
+  if (b.passes >= 2) return GOAL_CLASSES.MASTERCLASS;
   return GOAL_CLASSES.SOLO;
 }
 
 export function scoreGoal(state, scoringTeam, scorer) {
-  state.score[scoringTeam] += 1;
+  // Classify first, while the score still shows the pre-goal state.
   const classification = classifyGoal(state, scoringTeam);
+  state.score[scoringTeam] += 1;
   state.goalInfo = { team: scoringTeam, classification, scorer: scorer ? scorer.id : null };
+  state.goalLog.push({ team: scoringTeam, classification, at: Math.floor(state.elapsed) });
   state.phase = 'goal';
   state.phaseT = 0;
   state.events.push({ type: 'goal' });
@@ -305,7 +372,21 @@ function endMatch(state) {
 // ---------- restarts ----------
 
 function startRestart(state, kind, team, x, y) {
-  state.restart = { kind, team, x, y, timer: TIMING.restart };
+  // A restart is taken FROM THE SPOT where the rules put it — never
+  // from wherever the nearest player happens to be standing. Pick the
+  // taker now (the keeper for a goal kick, else the nearest outfield
+  // player); during the pause he walks to the spot (see update), and
+  // the ball is placed at the spot itself.
+  let taker = null;
+  let bd = Infinity;
+  for (const p of teamOf(state, team)) {
+    if (kind === 'goal-kick' ? p.role !== 'GK' : p.role === 'GK') continue;
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < bd) { bd = d; taker = p; }
+  }
+  if (!taker) taker = teamOf(state, team)[0];
+  state.restart = { kind, team, x, y, timer: TIMING.restart, taker };
+  state.pendingPass = null; // a dead ball ends any pass in flight
   state.phase = 'kickoff';
   state.phaseT = 0;
 }
@@ -313,25 +394,17 @@ function startRestart(state, kind, team, x, y) {
 function finishRestart(state) {
   const r = state.restart;
   state.restart = null;
+  // The ball restarts at the spot — throw-in where it crossed, corner
+  // at the corner arc, goal kick inside the goal area.
   state.ball.x = r.x;
   state.ball.y = r.y;
   state.ball.vx = 0;
   state.ball.vy = 0;
   state.ball.owner = null;
-  // Nearest player of the restarting team takes it.
-  let best = null;
-  let bd = Infinity;
-  for (const p of teamOf(state, r.team)) {
-    const d = Math.hypot(p.x - r.x, p.y - r.y);
-    if (d < bd) { bd = d; best = p; }
-  }
-  if (best) {
-    // Walk the taker to the spot first if far away — keep it simple:
-    // place the ball at the taker's feet.
-    state.ball.x = best.x;
-    state.ball.y = best.y;
-    setPossession(state, best);
-    if (r.team === 'home') state.controlled = best;
+  const taker = r.taker && r.taker.team === r.team ? r.taker : null;
+  if (taker) {
+    setPossession(state, taker);
+    if (r.team === 'home') state.controlled = taker;
   }
   state.phase = 'play';
   state.phaseT = 0;
@@ -357,21 +430,25 @@ function handleOutOfBounds(state, status) {
     startRestart(state, 'throw-in', team, x, y);
     return;
   }
-  // Crossed a goal line outside the mouth.
+  // Crossed a goal line outside the mouth. The rule: last touch by the
+  // DEFENDING team → corner for the attackers; last touch by the
+  // ATTACKING team → goal kick for the defenders. (This was inverted
+  // on both sides before the fix.)
   if (status === 'out-left') {
-    // Away attacks the left goal.
-    if (last === 'away') {
+    // The left goal is home's; away attacks it.
+    if (last === 'home') {
       startRestart(state, 'corner', 'away', PITCH.x + 8, b.y < cy ? PITCH.y + 8 : PITCH.y + PITCH.h - 8);
     } else {
-      startRestart(state, 'goal-kick', 'home', PITCH.x + BOX.depth * 0.7, cy);
+      startRestart(state, 'goal-kick', 'home', PITCH.x + SIX.depth * 0.6, cy);
     }
     return;
   }
   if (status === 'out-right') {
-    if (last === 'home') {
+    // The right goal is away's; home attacks it.
+    if (last === 'away') {
       startRestart(state, 'corner', 'home', PITCH.x + PITCH.w - 8, b.y < cy ? PITCH.y + 8 : PITCH.y + PITCH.h - 8);
     } else {
-      startRestart(state, 'goal-kick', 'away', PITCH.x + PITCH.w - BOX.depth * 0.7, cy);
+      startRestart(state, 'goal-kick', 'away', PITCH.x + PITCH.w - SIX.depth * 0.6, cy);
     }
   }
 }
@@ -387,8 +464,15 @@ export function update(state, input, dt) {
   if (state.phase === 'kickoff') {
     const wait = state.restart ? TIMING.restart : TIMING.kickoff;
     if (state.phaseT >= wait) {
-      if (state.restart) finishRestart(state);
-      else {
+      if (state.restart) {
+        // The restart fires once the taker has reached the spot (he
+        // walks there during the pause), with a hard cap so a restart
+        // can never stall the match.
+        const r = state.restart;
+        const arrived = !r.taker
+          || Math.hypot(r.taker.x - r.x, r.taker.y - r.y) < 26;
+        if (arrived || state.phaseT >= 3.0) finishRestart(state);
+      } else {
         state.phase = 'play';
         state.phaseT = 0;
         state.events.push({ type: 'whistle', short: true });
@@ -405,6 +489,7 @@ export function update(state, input, dt) {
 
   // Clock runs only in open play.
   if (state.phase === 'play') {
+    if (state.kickoffGrace > 0) state.kickoffGrace -= dt;
     state.timeLeft -= dt;
     state.elapsed += dt;
     if (state.timeLeft <= 0) {
@@ -429,7 +514,13 @@ export function update(state, input, dt) {
   }
   if (state.pendingPass) {
     state.pendingPass.t += dt;
-    if (state.pendingPass.t > 2.2) state.pendingPass = null;
+    // A pass is "in flight" for its flight time, not indefinitely:
+    // after 1.5s whatever happens next is a new phase of play.
+    if (state.pendingPass.t > 1.5) state.pendingPass = null;
+  }
+  if (state.passFx) {
+    state.passFx.t -= dt;
+    if (state.passFx.t <= 0) state.passFx = null;
   }
 
   // Possession seconds.
@@ -454,7 +545,18 @@ export function update(state, input, dt) {
     let move = { x: 0, y: 0 };
     let dash = false;
     let pressing = false;
-    if (!frozen) {
+    if (state.phase === 'kickoff' && state.restart && p === state.restart.taker) {
+      // Restart pause: everyone else is frozen, but the taker walks to
+      // the restart spot so the ball is played from the right place.
+      const r = state.restart;
+      const dx = r.x - p.x;
+      const dy = r.y - p.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 4) {
+        move = { x: dx / d, y: dy / d };
+        dash = d > 70;
+      }
+    } else if (!frozen) {
       if (p === state.controlled && p.team === 'home' && input) {
         move = input.move || { x: 0, y: 0 };
         dash = !!input.dash;
@@ -465,7 +567,7 @@ export function update(state, input, dt) {
         const d = decide(state, p, dt, state.rng);
         move = { x: d.mx, y: d.my };
         dash = !!d.dash;
-        pressing = !!d.wantTackle || (state.ball.owner && state.ball.owner.team !== p.team
+        pressing = !!d.wantTackle || !!d.pressing || (state.ball.owner && state.ball.owner.team !== p.team
           && Math.hypot(p.x - state.ball.x, p.y - state.ball.y) < 120 && p.role !== 'GK');
         if (d.wantPass) applyPass(state, p);
         if (d.wantShoot) {
@@ -481,7 +583,14 @@ export function update(state, input, dt) {
     }
     p.pressing = pressing;
     const moving = Math.hypot(move.x, move.y) > 0.05;
-    updateStamina(p, dt, { dash: dash && moving, pressing, moving });
+    // The tactic's pressDrain multiplier is real: HIGH PRESS tires a
+    // pressing team out faster, COUNTER conserves energy.
+    const mods = tacticOf(p.team === 'home' ? state.tactic : AWAY_TACTIC);
+    updateStamina(p, dt, {
+      dash: dash && moving, pressing, moving,
+      pressDrainMul: mods.pressDrain,
+      frozen: state.phase === 'goal' || state.phase === 'kickoff',
+    });
     // Accelerate toward desired velocity. Pressers get a small burst to
     // close the carrier down; the carrier dribbles a touch slower.
     const top = (p.role === 'GK' ? PLAYER.gkSpeed : dash ? PLAYER.dashSpeed : PLAYER.baseSpeed)
@@ -550,6 +659,10 @@ export function update(state, input, dt) {
   } else {
     updateBall(b, effDt);
     b.free += effDt;
+    // A pass that runs out of legs and stops dead before reaching
+    // anyone has failed — whoever walks onto it is recovering a loose
+    // ball, not completing the pass.
+    if (state.pendingPass && ballSpeed(b) === 0) state.pendingPass = null;
     // Trap / intercept / GK save. Fairness matters here: pick the
     // CLOSEST eligible player instead of the first in array order,
     // or one team would win every contested loose ball.
@@ -567,11 +680,51 @@ export function update(state, input, dt) {
           if (d < PLAYER.trapR && d < trapD) { trapD = d; trapper = p; }
         } else {
           if (p.role === 'GK' && d < 40 && d < saveD) { saveD = d; saver = p; }
-          if (d < 15 && d < blockD) { blockD = d; blocker = p; }
+          // Any player can block a fast ball — EXCEPT the intended
+          // receiver, who is trying to control it, not deflect it.
+          // (Excluding the whole passing team here was tried and
+          // rejected: the block rule doubles as the game's "ball slows
+          // near bodies" friction, and removing it for one team turned
+          // midfield into pinball — constant turnovers, no attacks.)
+          const isReceiver = state.pendingPass && state.pendingPass.to === p;
+          if (!isReceiver && d < 15 && d < blockD) { blockD = d; blocker = p; }
+        }
+      }
+      if (trapper && state.pendingPass && trapper.team === state.pendingPass.team) {
+        // Contested reception: a marker right on the receiver steps in
+        // front and takes the pass himself. Tight marking is the
+        // defence's real reward — passes into a marked man are risky.
+        let foe = null;
+        let fd = Infinity;
+        for (const f of opponentsOf(state, trapper.team)) {
+          if (f.role === 'GK') continue;
+          const d = Math.hypot(f.x - trapper.x, f.y - trapper.y);
+          if (d < fd) { fd = d; foe = f; }
+        }
+        if (foe && fd < 40 && Math.hypot(foe.x - b.x, foe.y - b.y) < 55
+          && state.rng.chance(0.18)) {
+          trapper = foe;
         }
       }
       if (trapper) {
-        setPossession(state, trapper);
+        // First-touch quality: a receiver meeting a FIRM pass can take
+        // a heavy touch — the ball squirts off his boot and drops
+        // loose nearby, a genuine contest for the second ball. Softer
+        // passes and loose balls are always controlled cleanly. (The
+        // squirted ball is slow, so the next trap is clean: one heavy
+        // touch per pass, no pinball.)
+        const heavyChance = state.pendingPass && trapper.team === state.pendingPass.team && speed > 200
+          ? Math.min(0.34, ((speed - 200) / 115) * 0.30) * accuracyFactor(trapper)
+          : 0;
+        if (heavyChance > 0 && state.rng.chance(heavyChance)) {
+          const a = Math.atan2(b.vy, b.vx) + state.rng.jitter(0.55);
+          const s2 = speed * 0.38;
+          b.vx = Math.cos(a) * s2;
+          b.vy = Math.sin(a) * s2;
+          b.lastTouch = trapper.team;
+        } else {
+          setPossession(state, trapper);
+        }
       } else if (saver && (!blocker || saveD <= blockD)) {
         // GK save: ball is flying at goal — parry it hard and wide so
         // it does not drop at the attacker's feet.
@@ -591,6 +744,11 @@ export function update(state, input, dt) {
         b.vx = Math.cos(a) * s2;
         b.vy = Math.sin(a) * s2;
         b.lastTouch = blocker.team;
+        // A pass cut out by a defender's block has FAILED, even if a
+        // teammate later recovers the loose ball.
+        if (state.pendingPass && blocker.team !== state.pendingPass.team) {
+          state.pendingPass = null;
+        }
       }
     }
   }

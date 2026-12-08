@@ -43,7 +43,7 @@ export const PLAYER = {
   gkSpeed: 168,
   accel: 1400,          // px/s^2 toward desired velocity
   separation: 30,       // min distance between players
-  trapR: 17,            // radius to trap a slow ball
+  trapR: 18,            // radius to trap a slow ball
   tackleR: 34,
   tackleCd: 1.1,
   passCd: 0.45,
@@ -66,15 +66,15 @@ export const BALL = {
   passMax: 580,
   shootMin: 380,
   shootMax: 980,
-  trapSpeed: 300,        // balls faster than this cannot be trapped
+  trapSpeed: 315,        // balls faster than this cannot be trapped
   saveSpeed: 620,        // balls faster than this need a GK dive to stop
 };
 
 export const AI = {
   thinkEvery: 0.12,     // seconds between AI decisions
   pressR: 190,           // how close a defender must be to press
-  shootR: 260,           // AI shoots inside this distance to goal
-  shootChance: 0.25,     // per decision tick when in range and lane is open
+  shootR: 275,           // AI shoots inside this distance to goal
+  shootChance: 0.30,     // per decision tick when in range and lane is open
   passChance: 0.22,      // per decision tick when pressed and a lane is open
   reaction: 0,           // away-team reaction handicap (seconds of delay)
   awaySpeed: 1.0,        // away team runs at full speed — even contest

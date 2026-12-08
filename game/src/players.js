@@ -108,13 +108,18 @@ export function formationSpot(p, ball, hasBall, tacticMods) {
   return { x, y: PITCH.y + v * PITCH.h };
 }
 
-// Stamina: drain while dashing/pressing, recover otherwise. Returns the
-// speed multiplier for this player (low stamina = slower).
+// Stamina: drain while dashing/pressing, recover otherwise. Pressing
+// drain scales with the team's tactic (active.pressDrainMul): HIGH
+// PRESS burns stamina, COUNTER conserves it.
 export function updateStamina(p, dt, active) {
+  // Dead-ball phases (goal celebration, kickoff, restarts) neither
+  // drain nor restore: otherwise the pause regen would silently hand
+  // back far more than the intended post-goal breather.
+  if (active.frozen) return;
   if (active.dash) {
     p.stamina -= PLAYER.dashDrain * dt;
   } else if (active.pressing) {
-    p.stamina -= PLAYER.pressDrain * dt;
+    p.stamina -= PLAYER.pressDrain * (active.pressDrainMul || 1) * dt;
   } else if (active.moving) {
     p.stamina += PLAYER.regen * dt;
   } else {
