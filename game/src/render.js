@@ -44,6 +44,15 @@ const CROWD = (() => {
 function drawStands(ctx, cheerT = -1) {
   ctx.fillStyle = COLOURS.bg;
   ctx.fillRect(0, 0, VIEW.W, VIEW.H);
+  // Stand tiers: faint horizontal bands with darker separator lines,
+  // so the surround reads as raked seating rather than flat darkness.
+  // The pitch is drawn over the middle afterwards.
+  for (let y = 0; y < VIEW.H; y += 44) {
+    ctx.fillStyle = 'rgba(255,255,255,0.022)';
+    ctx.fillRect(0, y, VIEW.W, 21);
+    ctx.fillStyle = 'rgba(0,0,0,0.20)';
+    ctx.fillRect(0, y + 21, VIEW.W, 2);
+  }
   // Crowd: faint dots everywhere outside the pitch. While a goal is
   // being celebrated the crowd bounces — dots grow and brighten in a
   // deterministic wave (driven by the celebration timer, no clocks).
@@ -57,11 +66,14 @@ function drawStands(ctx, cheerT = -1) {
       size = wave ? 3.4 : 2.2;
       bright = wave ? 2.1 : 1.3;
     }
-    ctx.fillStyle = d.c < 0.5
-      ? `rgba(233,204,134,${0.16 * bright})`
-      : `rgba(180,210,230,${0.13 * bright})`;
+    // Mostly neutrals, with a sprinkling of the two team colours.
+    if (d.c < 0.42) ctx.fillStyle = `rgba(233,204,134,${0.16 * bright})`;
+    else if (d.c < 0.74) ctx.fillStyle = `rgba(180,210,230,${0.13 * bright})`;
+    else if (d.c < 0.87) ctx.fillStyle = `rgba(56,199,228,${0.15 * bright})`;
+    else ctx.fillStyle = `rgba(243,138,82,${0.15 * bright})`;
     ctx.fillRect(d.x, d.y, size, size);
   }
+  drawAdBoards(ctx);
   // Floodlight glow in the corners.
   const glow = (x, y) => {
     const g = ctx.createRadialGradient(x, y, 4, x, y, 260);
@@ -76,6 +88,52 @@ function drawStands(ctx, cheerT = -1) {
   glow(VIEW.W - 60, VIEW.H - 60);
 }
 
+// LED-style ad boards along the top and bottom edges of the pitch —
+// part of the broadcast look. Static decoration; no game meaning.
+function drawAdBoards(ctx) {
+  const x0 = PITCH.x - 16;
+  const x1 = PITCH.x + PITCH.w + 16;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold 9px ${FONT}`;
+  for (const y of [PITCH.y - 18, PITCH.y + PITCH.h + 5]) {
+    ctx.fillStyle = '#0B1521';
+    ctx.fillRect(x0, y, x1 - x0, 13);
+    ctx.strokeStyle = 'rgba(233,204,134,0.45)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0, y, x1 - x0, 13);
+    ctx.fillStyle = 'rgba(233,204,134,0.78)';
+    for (let tx = x0 + 14; tx < x1 - 90; tx += 172) {
+      ctx.fillText('FINAL WHISTLE', tx, y + 7);
+    }
+    ctx.fillStyle = 'rgba(56,199,228,0.65)';
+    for (let tx = x0 + 100; tx < x1 - 40; tx += 172) {
+      ctx.fillText('5 v 5', tx, y + 7);
+    }
+  }
+}
+
+// Deterministic grass speckle inside the pitch (same fixed-seed trick
+// as the crowd), so the turf has a faint texture instead of flat bands.
+const GRASS = (() => {
+  let a = 987654321;
+  const next = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const dots = [];
+  for (let i = 0; i < 700; i++) {
+    dots.push({
+      x: PITCH.x + next() * PITCH.w,
+      y: PITCH.y + next() * PITCH.h,
+      c: next(),
+    });
+  }
+  return dots;
+})();
+
 function drawPitch(ctx) {
   const { x, y, w, h } = PITCH;
   // Mowing stripes.
@@ -83,6 +141,11 @@ function drawPitch(ctx) {
   for (let i = 0; i < bands; i++) {
     ctx.fillStyle = i % 2 === 0 ? COLOURS.pitchA : COLOURS.pitchB;
     ctx.fillRect(x + (w / bands) * i, y, w / bands + 1, h);
+  }
+  // Turf speckle.
+  for (const d of GRASS) {
+    ctx.fillStyle = d.c < 0.5 ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.035)';
+    ctx.fillRect(d.x, d.y, 2, 2);
   }
   ctx.strokeStyle = COLOURS.line;
   ctx.lineWidth = 2.5;
@@ -175,7 +238,7 @@ function drawGoals(ctx, state) {
   }
 }
 
-function drawPlayer(ctx, p, isControlled) {
+function drawPlayer(ctx, p, isControlled, others = [], t = 0) {
   const r = PLAYER.r;
   // Shadow.
   ctx.fillStyle = COLOURS.shadow;
@@ -184,6 +247,13 @@ function drawPlayer(ctx, p, isControlled) {
   ctx.fill();
   // Selection ring.
   if (isControlled) {
+    // Soft pulsing outer glow so the controlled player reads at a
+    // glance even in a crowd.
+    ctx.strokeStyle = 'rgba(233,204,134,0.35)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r + 11 + Math.sin(t * 4) * 1.6, 0, Math.PI * 2);
+    ctx.stroke();
     ctx.strokeStyle = COLOURS.accent;
     ctx.lineWidth = 3;
     ctx.beginPath();
@@ -227,7 +297,12 @@ function drawPlayer(ctx, p, isControlled) {
     const w = isControlled ? 40 : 30;
     const frac = p.stamina / PLAYER.staminaMax;
     const bx = p.x - w / 2;
-    const by = p.y + r + (isControlled ? 7 : 5);
+    let by = p.y + r + (isControlled ? 7 : 5);
+    // If another player is crowding the space below, flip the bar
+    // above the player instead of painting it across a shirt.
+    const blockedBelow = others.some((q) => q !== p
+      && Math.abs(q.x - p.x) < 32 && q.y - p.y > 4 && q.y - p.y < 46);
+    if (blockedBelow) by = p.y - r - (isControlled ? 12 : 10);
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(bx - 1, by - 1, w + 2, 6);
     ctx.fillStyle = frac > 0.5 ? COLOURS.ok : frac > 0.25 ? COLOURS.accent : COLOURS.danger;
@@ -277,10 +352,10 @@ function drawBall(ctx, b) {
   ctx.fill();
 }
 
-function drawGuides(ctx, state, ui) {
-  const p = state.controlled;
+// Pass in flight, part 1: the dashed path. Drawn BEFORE the players
+// so the line passes behind shirt numbers instead of across them.
+function drawPassPath(ctx, state) {
   const b = state.ball;
-  // Pass in flight: dashed line from the ball to the intended receiver.
   if (state.pendingPass && !b.owner) {
     const t = state.pendingPass.to;
     ctx.strokeStyle = 'rgba(233,204,134,0.85)';
@@ -291,10 +366,26 @@ function drawGuides(ctx, state, ui) {
     ctx.lineTo(t.x, t.y);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = COLOURS.accent;
+  }
+}
+
+function drawGuides(ctx, state, ui) {
+  const p = state.controlled;
+  const b = state.ball;
+  // Pass in flight, part 2: the receiver marker — an open ring AROUND
+  // the receiver, never a dot over the shirt number.
+  if (state.pendingPass && !b.owner) {
+    const t = state.pendingPass.to;
+    ctx.strokeStyle = COLOURS.accent;
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(t.x, t.y, 5, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.arc(t.x, t.y, PLAYER.r + 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(233,204,134,0.45)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, PLAYER.r + 10, 0, Math.PI * 2);
+    ctx.stroke();
   }
   // Shoot guide: while the mouse is held and we have the ball, show the
   // aim arrow and a power bar.
@@ -338,6 +429,11 @@ function drawHUD(ctx, state, ui) {
   ctx.stroke();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  // Team colour chips flanking the score, broadcast-bug style.
+  ctx.fillStyle = COLOURS.home;
+  ctx.fillRect(bx + 26, 24, 10, 16);
+  ctx.fillStyle = COLOURS.away;
+  ctx.fillRect(bx + bw - 36, 24, 10, 16);
   ctx.font = `bold 28px ${FONT}`;
   ctx.fillStyle = '#FFFFFF';
   const score = `${state.score.home}  :  ${state.score.away}`;
@@ -349,22 +445,29 @@ function drawHUD(ctx, state, ui) {
   ctx.fillStyle = COLOURS.away;
   ctx.textAlign = 'left';
   ctx.fillText('CPU', bx + bw - 78, 32);
+  // Gold hairline between the score row and the clock.
+  ctx.fillStyle = 'rgba(233,204,134,0.5)';
+  ctx.fillRect(bx + 100, 44, bw - 200, 1.5);
   // Clock under the score, with a small red tint in the final 30s.
   ctx.font = `bold 20px ${FONT}`;
   ctx.fillStyle = state.timeLeft <= 30 && state.phase === 'play' ? '#FF9A7A' : '#FFFFFF';
   ctx.textAlign = 'center';
   ctx.fillText(fmtClock(state.timeLeft), VIEW.W / 2, 58);
-  // Tactic badge, top left.
+  // Tactic badge, top left — opaque panel with a gold edge strip and
+  // the tactic's key number, so the active tactic reads instantly.
   const t = tacticOf(state.tactic);
   ctx.fillStyle = COLOURS.hudBg;
   roundRect(ctx, 14, 10, 218, 62, 10);
   ctx.fill();
   ctx.strokeStyle = COLOURS.hudLine;
   ctx.stroke();
+  ctx.fillStyle = COLOURS.accent;
+  ctx.fillRect(14, 16, 5, 50);
   ctx.textAlign = 'left';
   ctx.font = `bold 17px ${FONT}`;
   ctx.fillStyle = COLOURS.accent;
-  ctx.fillText(t.label, 28, 30);
+  const keyNum = TACTIC_ORDER.indexOf(state.tactic) + 1;
+  ctx.fillText(`${keyNum} · ${t.label}`, 30, 30);
   ctx.font = `15px ${FONT}`;
   ctx.fillStyle = '#D7E4EA';
   ctx.fillText(t.blurb, 28, 54);
@@ -425,17 +528,63 @@ function drawToast(ctx, ui) {
   ctx.restore();
 }
 
+// Confetti for the goal celebration: deterministic particles (fixed
+// seed, positions a function of the celebration timer — no clocks, so
+// screenshot mode shows the same frame every time).
+const CONFETTI = (() => {
+  let a = 424242;
+  const next = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const palette = ['#E9CC86', '#38C7E4', '#F38A52', '#FFFFFF'];
+  const parts = [];
+  for (let i = 0; i < 130; i++) {
+    parts.push({
+      x: next() * VIEW.W,
+      y: next() * VIEW.H,
+      fall: 130 + next() * 190,
+      sway: 6 + next() * 14,
+      ph: next() * Math.PI * 2,
+      s: 3 + next() * 3.5,
+      c: palette[i % palette.length],
+    });
+  }
+  return parts;
+})();
+
+function drawConfetti(ctx, state) {
+  const t = state.phaseT;
+  for (const p of CONFETTI) {
+    const yy = ((p.y + t * p.fall) % (VIEW.H + 24)) - 12;
+    const xx = p.x + Math.sin(t * 2.4 + p.ph) * p.sway;
+    ctx.fillStyle = p.c;
+    ctx.globalAlpha = 0.85;
+    ctx.fillRect(xx, yy, p.s, p.s * 0.62);
+  }
+  ctx.globalAlpha = 1;
+}
+
 function drawGoalBanner(ctx, state) {
   const info = state.goalInfo;
   if (!info) return;
   const a = Math.min(1, state.phaseT * 3);
   ctx.save();
   ctx.globalAlpha = a;
-  ctx.fillStyle = 'rgba(16,29,43,0.55)';
+  // Nearly opaque band: the pitch and players behind the letters must
+  // not show through the letter counters.
+  ctx.fillStyle = 'rgba(13,24,36,0.88)';
   ctx.fillRect(0, 210, VIEW.W, 190);
+  ctx.fillStyle = 'rgba(233,204,134,0.75)';
+  ctx.fillRect(0, 210, VIEW.W, 3);
+  ctx.fillRect(0, 397, VIEW.W, 3);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = `bold 92px ${FONT}`;
+  // The word pops in over the first quarter second, then settles.
+  const pop = 0.84 + 0.16 * Math.min(1, state.phaseT * 4);
+  ctx.font = `bold ${Math.round(92 * pop)}px ${FONT}`;
   ctx.fillStyle = info.team === 'home' ? COLOURS.home : COLOURS.away;
   ctx.strokeStyle = 'rgba(0,0,0,0.6)';
   ctx.lineWidth = 8;
@@ -496,12 +645,57 @@ function drawTitle(ctx, state) {
   ctx.fillRect(0, 0, VIEW.W, VIEW.H);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  // Crest: a ball emblem on a gold rule, above the wordmark.
+  const ey = 106;
+  ctx.strokeStyle = 'rgba(233,204,134,0.8)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(VIEW.W / 2 - 196, ey);
+  ctx.lineTo(VIEW.W / 2 - 40, ey);
+  ctx.moveTo(VIEW.W / 2 + 40, ey);
+  ctx.lineTo(VIEW.W / 2 + 196, ey);
+  ctx.stroke();
+  ctx.fillStyle = COLOURS.ball;
+  ctx.beginPath();
+  ctx.arc(VIEW.W / 2, ey, 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = COLOURS.accent;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = '#101D2B';
+  ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+    const px = VIEW.W / 2 + Math.cos(a) * 9.5;
+    const py = ey + Math.sin(a) * 9.5;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(16,29,43,0.65)';
+  ctx.lineWidth = 1.5;
+  for (let i = 0; i < 5; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+    ctx.beginPath();
+    ctx.moveTo(VIEW.W / 2 + Math.cos(a) * 9.5, ey + Math.sin(a) * 9.5);
+    ctx.lineTo(VIEW.W / 2 + Math.cos(a) * 22, ey + Math.sin(a) * 22);
+    ctx.stroke();
+  }
+  // Wordmark: white-to-gold gradient with a gold underline flourish.
   ctx.font = `bold 92px ${FONT}`;
-  ctx.fillStyle = '#FFFFFF';
+  try { ctx.letterSpacing = '3px'; } catch { /* older engines: no-op */ }
+  const grad = ctx.createLinearGradient(0, 158, 0, 256);
+  grad.addColorStop(0, '#FFFFFF');
+  grad.addColorStop(1, '#E9CC86');
+  ctx.fillStyle = grad;
   ctx.strokeStyle = 'rgba(0,0,0,0.55)';
   ctx.lineWidth = 6;
   ctx.strokeText('FINAL WHISTLE', VIEW.W / 2, 208);
   ctx.fillText('FINAL WHISTLE', VIEW.W / 2, 208);
+  try { ctx.letterSpacing = '0px'; } catch { /* no-op */ }
+  ctx.fillStyle = COLOURS.accent;
+  roundRect(ctx, VIEW.W / 2 - 110, 256, 220, 5, 2.5);
+  ctx.fill();
   ctx.font = `bold 26px ${FONT}`;
   ctx.fillStyle = COLOURS.accent;
   ctx.fillText('Five players. Three minutes. One last chance.', VIEW.W / 2, 282);
@@ -514,7 +708,9 @@ function drawTitle(ctx, state) {
   let cx = VIEW.W / 2 - 190;
   for (const c of chips) {
     const w = ctx.measureText(c).width + 34;
-    ctx.fillStyle = 'rgba(233,204,134,0.14)';
+    // Opaque chip: players behind the title backdrop must never show
+    // through a label.
+    ctx.fillStyle = '#1C3648';
     roundRect(ctx, cx, 372, w, 36, 18);
     ctx.fill();
     ctx.strokeStyle = COLOURS.hudLine;
@@ -613,30 +809,44 @@ function drawFullTime(ctx, state) {
   ctx.fillStyle = state.winner === 'home' ? COLOURS.ok : state.winner === 'away' ? '#FF9A7A' : COLOURS.accent;
   ctx.fillText(result, VIEW.W / 2, 226);
   const poss = possessionPct(state);
+  const accH = passAccuracy(state.stats.home);
+  const accA = passAccuracy(state.stats.away);
+  // Each row: label, home display, away display, home number, away
+  // number (the numbers drive the comparison bar under the row).
   const rows = [
-    ['Shots', state.stats.home.shots, state.stats.away.shots],
-    ['Shots on target', state.stats.home.onTarget, state.stats.away.onTarget],
-    ['Possession', `${poss.home}%`, `${poss.away}%`],
-    ['Pass accuracy', `${passAccuracy(state.stats.home)}%`, `${passAccuracy(state.stats.away)}%`],
-    ['Tackles won', state.stats.home.tackles, state.stats.away.tackles],
+    ['Shots', state.stats.home.shots, state.stats.away.shots, state.stats.home.shots, state.stats.away.shots],
+    ['Shots on target', state.stats.home.onTarget, state.stats.away.onTarget, state.stats.home.onTarget, state.stats.away.onTarget],
+    ['Possession', `${poss.home}%`, `${poss.away}%`, poss.home, poss.away],
+    ['Pass accuracy', `${accH}%`, `${accA}%`, accH, accA],
+    ['Tackles won', state.stats.home.tackles, state.stats.away.tackles, state.stats.home.tackles, state.stats.away.tackles],
   ];
   ctx.font = `bold 19px ${FONT}`;
   ctx.fillStyle = COLOURS.accent;
   ctx.textAlign = 'center';
-  ctx.fillText('YOU', VIEW.W / 2 - 80, 282);
-  ctx.fillText('CPU', VIEW.W / 2 + 190, 282);
+  ctx.fillText('YOU', VIEW.W / 2 - 110, 282);
+  ctx.fillText('CPU', VIEW.W / 2 + 110, 282);
   ctx.textAlign = 'left';
   let y = 318;
-  for (const [label, h, a] of rows) {
+  for (const [label, h, a, hn, an] of rows) {
     ctx.font = `18px ${FONT}`;
     ctx.fillStyle = '#D7E4EA';
-    ctx.fillText(label, px + 60, y);
+    ctx.fillText(label, px + 48, y);
     ctx.font = `bold 20px ${FONT}`;
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
-    ctx.fillText(String(h), VIEW.W / 2 - 80, y);
-    ctx.fillText(String(a), VIEW.W / 2 + 190, y);
+    ctx.fillText(String(h), VIEW.W / 2 - 110, y);
+    ctx.fillText(String(a), VIEW.W / 2 + 110, y);
     ctx.textAlign = 'left';
+    // Comparison bar: the home share in cyan, the rest in orange.
+    const total = hn + an;
+    const share = total > 0 ? hn / total : 0.5;
+    const barX = px + 48;
+    const barW = 584;
+    const homeW = Math.round(barW * share);
+    ctx.fillStyle = COLOURS.home;
+    ctx.fillRect(barX, y + 13, Math.max(0, homeW - 2), 5);
+    ctx.fillStyle = COLOURS.away;
+    ctx.fillRect(barX + homeW + 2, y + 13, barW - homeW - 2, 5);
     y += 38;
   }
   // Goal log: every goal with its classification, as it happened.
@@ -670,17 +880,19 @@ export function draw(ctx, state, ui) {
   drawStands(ctx, state.phase === 'goal' ? state.phaseT : -1);
   drawPitch(ctx);
   drawGoals(ctx, state);
+  drawPassPath(ctx, state);
   const players = allPlayers(state);
   // Draw away players first, then home, then the ball on top.
   for (const p of players.filter((p) => p.team === 'away')) {
-    drawPlayer(ctx, p, false);
+    drawPlayer(ctx, p, false, players, state.elapsed);
   }
   for (const p of players.filter((p) => p.team === 'home')) {
-    drawPlayer(ctx, p, p === state.controlled && ui.screen === 'game');
+    drawPlayer(ctx, p, p === state.controlled && ui.screen === 'game', players, state.elapsed);
   }
   drawBall(ctx, state.ball);
   drawPassFx(ctx, state);
   drawGuides(ctx, state, ui);
+  if (state.phase === 'goal') drawConfetti(ctx, state);
   if (ui.screen === 'game' || ui.screen === 'pause') {
     drawHUD(ctx, state, ui);
     drawToast(ctx, ui);

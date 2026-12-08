@@ -16,7 +16,7 @@ export const COLOURS = {
   white: '#FFFFFF',
   ball: '#F5F2E8',
   shadow: 'rgba(0,0,0,0.35)',
-  hudBg: 'rgba(16,29,43,0.88)',
+  hudBg: '#152A3E',
   hudLine: 'rgba(233,204,134,0.55)',
   danger: '#E4572E',
   ok: '#7BD389',
