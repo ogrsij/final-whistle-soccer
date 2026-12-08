@@ -216,10 +216,16 @@ export function decide(state, p, dt, rng) {
   const weHaveBall = ball.owner && ball.owner.team === p.team;
   const iHaveBall = ball.owner === p;
   let d;
-  if (!ball.owner) {
-    d = decideLooseBall(state, p, rng);
-  } else if (p.role === 'GK') {
+  if (p.role === 'GK') {
+    // The keeper ALWAYS uses the keeper branch — including while the
+    // ball is loose. Routing a loose ball to decideLooseBall first
+    // (as before) meant a shot flying at goal was answered by the
+    // generic chase logic, and decideGK's dive condition could never
+    // fire at all. decideGK handles every ball state itself: dive at
+    // a shot, play out when it has the ball, hold the line otherwise.
     d = decideGK(state, p, rng);
+  } else if (!ball.owner) {
+    d = decideLooseBall(state, p, rng);
   } else if (iHaveBall) {
     d = decideCarrier(state, p, mods, rng);
   } else if (weHaveBall) {
@@ -286,7 +292,15 @@ function decideCarrier(state, p, mods, rng) {
   }
   const m = moveToward(p, tx + steerX, ty + steerY, 1);
   // Sprint into space when the lane ahead is clear.
-  const dash = !pressed && dGoal > 200 && p.stamina > 45 && rng.chance(0.5);
+  let dash = !pressed && dGoal > 200 && p.stamina > 45 && rng.chance(0.5);
+  // On a genuine break (the ball was just won and this team's tactic
+  // is built to run forward — COUNTER), the carrier bursts toward
+  // goal instead of cruising: the transition IS the tactic's payoff,
+  // and it only exists inside the brief justWon window.
+  if (state.justWon > 0 && state.justWonTeam === p.team && mods.runForward > 1
+    && p.stamina > 30) {
+    dash = true;
+  }
   return { ...m, dash, wantPass: false, wantShoot: false, wantTackle: false };
 }
 

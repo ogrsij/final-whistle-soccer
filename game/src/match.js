@@ -58,6 +58,7 @@ export function createMatch(seed, opts = {}) {
     pendingPass: null,     // {to, team, t}
     justWon: 0,            // seconds since a team won the ball (counter runs)
     justWonTeam: null,
+    lastPossTeam: null,    // last team to hold the ball substantively (A1)
     goalInfo: null,        // {team, classification, scorer}
     goalLog: [],           // [{team, classification, at}] for FULL TIME
     passFx: null,          // {x, y, t} brief ring when a pass lands
@@ -118,6 +119,12 @@ function setupKickoff(state, team, fresh = false) {
   state.regain = null;
   state.regainHold = 0;
   state.pendingPass = null;
+  // A kickoff is a hard reset for the evidence goal classification
+  // reads: the kicking team substantively holds the ball, and no
+  // shot from the previous phase of the match may label the next
+  // goal (round-4 A1/A2).
+  state.lastPossTeam = team;
+  state.lastShot = null;
   state.phase = 'kickoff';
   state.phaseT = 0;
   state.restart = null;
@@ -176,10 +183,22 @@ function setPossession(state, p) {
     state.passFx = { x: p.x, y: p.y, t: 0.55 };
   }
   if (prevTeam === p.team) return;
-  // A quick regain flashes the counter-attack runs even before the
-  // sequence is proven.
-  state.justWon = 1.4;
-  state.justWonTeam = p.team;
+  // justWon is the counter-attack trigger, and it must mean the ball
+  // was genuinely WON from the opponents. Judge it against the last
+  // team to hold the ball substantively (state.lastPossTeam, kept by
+  // the update loop): collecting a loose ball your own team just
+  // played — a completed pass, a heavy touch, a blocked pass your
+  // teammate recovers — is a continuation of your own possession,
+  // not a counter-attack launch. (Judging by prevOwner alone failed
+  // here: the ball is almost always ownerless when collected, so a
+  // teammate's pass used to flash the counter runs.)
+  if (state.lastPossTeam && state.lastPossTeam !== p.team) {
+    state.justWon = 1.4;
+    state.justWonTeam = p.team;
+    // A genuine change of attacking team also retires the previous
+    // team's shot record, so it can never classify the next goal.
+    state.lastShot = null;
+  }
   // Possession changed team. A loose-ball scramble does NOT end an
   // attacking sequence: the new team must hold the ball (1.5s) or
   // complete a pass before their sequence replaces the old one. That
@@ -313,7 +332,7 @@ function applyShoot(state, p, angle, power) {
   const st = state.stats[p.team];
   st.shots += 1;
   if (onTarget) st.onTarget += 1;
-  state.lastShot = { team: p.team, dist: dGoal, onTarget };
+  state.lastShot = { team: p.team, dist: dGoal, onTarget, at: state.elapsed };
   p.shootCd = PLAYER.shootCd;
   kick(state.ball, finalAngle, finalPower);
   state.ball.lastTouch = p.team;
@@ -360,8 +379,20 @@ export function classifyGoal(state, scoringTeam) {
   } else if (state.buildUp && state.buildUp.team === scoringTeam) {
     b = state.buildUp;
   }
-  const s = state.lastShot && state.lastShot.team === scoringTeam
+  const rawShot = state.lastShot && state.lastShot.team === scoringTeam
     ? state.lastShot
+    : null;
+  // A shot record is evidence about THIS goal only while it is
+  // fresh: struck during the sequence that produced the goal (not
+  // before it started) and within the last few seconds. A shot from
+  // an earlier, finished attack — even by the same team — must not
+  // relabel a later dribble-in or scramble as a LONG-RANGE SCREAMER.
+  // (Kickoffs, restarts and genuine possession changes also clear
+  // lastShot outright; this window is the second line of defence.)
+  const s = rawShot && rawShot.at !== undefined
+    && rawShot.at >= b.wonAt - 0.001
+    && state.elapsed - rawShot.at <= 8
+    ? rawShot
     : null;
   const final30 = state.timeLeft <= 30;
   // IMPORTANT: scoreGoal classifies BEFORE incrementing the score, so
@@ -424,6 +455,11 @@ function startRestart(state, kind, team, x, y) {
   if (!taker) taker = teamOf(state, team)[0];
   state.restart = { kind, team, x, y, timer: TIMING.restart, taker };
   state.pendingPass = null; // a dead ball ends any pass in flight
+  // A restart is a clean break: the restart team substantively holds
+  // the ball from here, and any shot struck before the stoppage is
+  // history — it may not classify the next goal.
+  state.lastPossTeam = team;
+  state.lastShot = null;
   // The ball is dead: take it off the carrier's feet (a dribble-out
   // now reaches here with an owner) and place it on the spot for the
   // whole pause, not just at the moment play resumes.
@@ -640,7 +676,9 @@ export function update(state, input, dt) {
     });
     // Accelerate toward desired velocity. Pressers get a small burst to
     // close the carrier down; the carrier dribbles a touch slower.
-    const top = (p.role === 'GK' ? PLAYER.gkSpeed : dash ? PLAYER.dashSpeed : PLAYER.baseSpeed)
+    const top = (p.role === 'GK'
+      ? (p.gkDive > 0 ? PLAYER.dashSpeed : PLAYER.gkSpeed) // a dive is a lunge, not a jog
+      : dash ? PLAYER.dashSpeed : PLAYER.baseSpeed)
       * speedFactor(p)
       * (p.pressing ? 1.05 : 1)
       * (state.ball.owner === p ? 0.95 : 1);
@@ -687,29 +725,39 @@ export function update(state, input, dt) {
   const b = state.ball;
   if (b.owner) {
     b.owner.possessT += dt;
+    // Substantive possession: holding the ball a beat makes your
+    // team the last real holder — the reference point setPossession
+    // uses to decide whether the next collection is a genuine win
+    // from the opponents or a continuation of your own ball.
+    if (b.owner.possessT >= 0.4) state.lastPossTeam = b.owner.team;
     // Dribbler-beats tracking. Closing in on a defender is NOT a
     // beat — it only ARMS the encounter (f.beatClose). (The arm
     // radius is 36px, not the old 24px proximity test: body
     // separation keeps players ~30px apart, so a 24px trigger could
     // almost never fire at all.) The beat counts when the carrier
-    // then gets PAST him: the defender ends up behind the carrier's
-    // line of travel while the carrier still has the ball. If the
-    // encounter instead dissolves (the carrier checks back, is
-    // shepherded wide, loses the ball), no beat is recorded.
-    // Credited to the carrier's sequence.
+    // gets PAST the defender ON THE GOAL AXIS: the defender's
+    // projection relative to the carrier (relProj, positive while
+    // he is still between the carrier and the attacked goal) flips
+    // negative while the carrier still has the ball. Judging by the
+    // goal axis — not by the carrier's facing or velocity line — is
+    // what keeps the count honest: a carrier who turns around or
+    // checks back leaves the defender goal-side (relProj grows), so
+    // no beat is manufactured; only genuinely carrying the ball past
+    // the man flips the sign. If the encounter instead dissolves
+    // (the carrier is shepherded wide, loses the ball), no beat is
+    // recorded. Credited to the carrier's sequence.
     if (state.phase === 'play') {
       const carrier = b.owner;
-      const spd = Math.hypot(carrier.vx, carrier.vy);
-      const ux = spd > 40 ? carrier.vx / spd : Math.cos(carrier.facing);
-      const uy = spd > 40 ? carrier.vy / spd : Math.sin(carrier.facing);
+      const dir = carrier.team === 'home' ? 1 : -1;
       for (const f of opponentsOf(state, carrier.team)) {
         if (f.role === 'GK' || f.beaten) continue;
         const dx = f.x - carrier.x;
         const dy = f.y - carrier.y;
         const d = Math.hypot(dx, dy);
-        if (f.beatClose && dx * ux + dy * uy < -6) {
-          // Armed, and now behind the carrier's line of travel
-          // while he still has the ball: a genuine beat.
+        const relProj = dx * dir;
+        if (f.beatClose && relProj < -8) {
+          // Armed, and now carried past on the goal axis while he
+          // still has the ball: a genuine beat.
           f.beaten = true;
           f.beatClose = false;
           if (state.buildUp && carrier.team === state.buildUp.team) {
@@ -717,7 +765,9 @@ export function update(state, input, dt) {
           } else if (state.regain && carrier.team === state.regain.team) {
             state.regain.beats += 1;
           }
-        } else if (d < 36) {
+        } else if (d < 36 && relProj > -6) {
+          // Arm only a defender who is still goal-side (or level):
+          // a man already behind the carrier was never engaged.
           f.beatClose = true;
         } else if (d > 64) {
           f.beatClose = false;

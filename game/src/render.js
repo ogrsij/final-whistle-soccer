@@ -346,12 +346,21 @@ function drawBall(ctx, b) {
   ctx.beginPath();
   ctx.ellipse(b.x + 3, b.y + 5, BALL.r, BALL.r * 0.5, 0, 0, Math.PI * 2);
   ctx.fill();
+  // The ball is drawn after every player, and gets a light halo plus
+  // a firm dark outline, so it can never be swallowed by a crowd of
+  // shirts — in a goalmouth scramble the ball is the one thing the
+  // eye must keep.
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, BALL.r + 2, 0, Math.PI * 2);
+  ctx.stroke();
   ctx.fillStyle = COLOURS.ball;
   ctx.beginPath();
   ctx.arc(b.x, b.y, BALL.r, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = 'rgba(0,0,0,0.4)';
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  ctx.lineWidth = 2;
   ctx.stroke();
   ctx.fillStyle = '#222222';
   ctx.beginPath();
@@ -371,8 +380,11 @@ function drawPassLanes(ctx, state) {
   const carrier = state.ball.owner;
   if (!carrier || carrier.team !== 'home') return;
   const targets = passLaneTargets(state, carrier, 3);
-  ctx.strokeStyle = 'rgba(233,204,134,0.30)';
-  ctx.lineWidth = 1.5;
+  // Round-4: at 0.30 alpha / 1.5px the lanes were too faint to read
+  // in a still frame — raised to 0.55 / 2px, still clearly a guide
+  // rather than scenery.
+  ctx.strokeStyle = 'rgba(233,204,134,0.55)';
+  ctx.lineWidth = 2;
   ctx.setLineDash([3, 8]);
   for (const t of targets) {
     ctx.beginPath();
@@ -394,12 +406,18 @@ function drawPressRings(ctx, state, t) {
     if (!p.pressing) continue;
     const col = p.team === 'home' ? '56,199,228' : '243,138,82';
     const pulse = 1 + Math.sin(t * 5 + p.x * 0.05) * 0.06;
-    ctx.strokeStyle = `rgba(${col},0.42)`;
-    ctx.lineWidth = 3;
+    // Round-4: a soft filled disc under a stronger ring, so a press
+    // reads unmistakably even in a single screenshot frame.
+    ctx.fillStyle = `rgba(${col},0.13)`;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + PLAYER.r * 0.55, (PLAYER.r + 8) * pulse, (PLAYER.r + 8) * 0.45 * pulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${col},0.65)`;
+    ctx.lineWidth = 3.5;
     ctx.beginPath();
     ctx.ellipse(p.x, p.y + PLAYER.r * 0.55, (PLAYER.r + 7) * pulse, (PLAYER.r + 7) * 0.45 * pulse, 0, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.strokeStyle = `rgba(${col},0.18)`;
+    ctx.strokeStyle = `rgba(${col},0.30)`;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.ellipse(p.x, p.y + PLAYER.r * 0.55, (PLAYER.r + 13) * pulse, (PLAYER.r + 13) * 0.45 * pulse, 0, 0, Math.PI * 2);
@@ -420,19 +438,21 @@ function drawCounterArrows(ctx, state) {
   const team = state.justWonTeam;
   const dir = team === 'home' ? 1 : -1;
   const col = team === 'home' ? '56,199,228' : '243,138,82';
-  const alpha = Math.min(1, state.justWon / 1.4) * 0.8;
+  const alpha = Math.min(1, state.justWon / 1.4) * 0.9;
   ctx.fillStyle = `rgba(${col},${alpha})`;
   for (const p of allPlayers(state)) {
     if (p.team !== team || p.role === 'GK') continue;
     if (state.ball.owner === p) continue;
     if (p.vx * dir < 70) continue; // only real forward runs
-    const ax = p.x + dir * (PLAYER.r + 16);
+    // Round-4: a longer, larger chevron — the break should read at a
+    // glance, in motion and in a still frame alike.
+    const ax = p.x + dir * (PLAYER.r + 24);
     const ay = p.y;
     ctx.beginPath();
-    ctx.moveTo(ax + dir * 9, ay);
-    ctx.lineTo(ax - dir * 5, ay - 8);
-    ctx.lineTo(ax - dir * 1, ay);
-    ctx.lineTo(ax - dir * 5, ay + 8);
+    ctx.moveTo(ax + dir * 14, ay);
+    ctx.lineTo(ax - dir * 8, ay - 12);
+    ctx.lineTo(ax - dir * 2, ay);
+    ctx.lineTo(ax - dir * 8, ay + 12);
     ctx.closePath();
     ctx.fill();
   }

@@ -106,16 +106,18 @@ export function buildShot(name, seed) {
     }
     case 'press': {
       // HIGH PRESS in action: sim until a genuine press is on — at
-      // least two players flagged pressing by the real AI decisions —
-      // so the press rings show around a live carrier.
+      // least two HOME players flagged pressing by the real AI
+      // decisions (the condition counts the home press only, never
+      // both teams combined) — so the press rings show the home
+      // tactic closing on a live carrier.
       for (let attempt = 0; attempt < 16; attempt++) {
         const state = createMatch(s + attempt * 77);
         state.tactic = 'HIGH_PRESS';
         const found = simulateUntil(
           state,
           (st) => st.phase === 'play' && st.elapsed > 20
-            && st.home.concat(st.away).filter((p) => p.pressing).length >= 2
-            && st.ball.owner,
+            && st.home.filter((p) => p.pressing).length >= 2
+            && st.ball.owner && st.ball.owner.team === 'away',
           90,
         );
         if (found) return { state, screen: 'game' };
@@ -149,13 +151,15 @@ export function buildShot(name, seed) {
       return { state, screen: 'game' };
     }
     case 'goal': {
-      // Try genuine sims until a goal happens, then freeze 0.8s into
-      // the celebration (ball in the net, GOAL banner up).
+      // Try genuine sims until a HOME goal happens (the preset's
+      // condition is the home team scoring, not any goal), then
+      // freeze 0.8s into the celebration (ball in the net, GOAL
+      // banner up).
       for (let attempt = 0; attempt < 24; attempt++) {
         const state = createMatch(s + attempt * 101);
         const scored = simulateUntil(
           state,
-          (st) => st.phase === 'goal',
+          (st) => st.phase === 'goal' && st.goalInfo && st.goalInfo.team === 'home',
           150,
         );
         if (scored) {
@@ -189,12 +193,25 @@ export function buildShot(name, seed) {
       return { state, screen: 'game' };
     }
     case 'end': {
-      // A full 180s match, rendered on the FULL TIME screen. The clock
-      // only runs in open play, so simulate until the match actually
-      // ends rather than for a fixed wall-clock span.
-      const state = createMatch(s);
-      simulateUntil(state, (st) => st.phase === 'fulltime', 300);
-      return { state, screen: 'fulltime' };
+      // A full 180s match on the FULL TIME screen — specifically a
+      // CLOSE HOME WIN (one-goal margin, goals in the game), found by
+      // genuinely simulating whole matches until one ends that way.
+      // Nothing about the scoreline is arranged: the camera simply
+      // keeps playing until a match it wants actually happens. The
+      // clock only runs in open play, so simulate until each match
+      // actually ends rather than for a fixed wall-clock span.
+      let last = null;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const state = createMatch(s + attempt * 37);
+        simulateUntil(state, (st) => st.phase === 'fulltime', 300);
+        last = state;
+        if (state.phase === 'fulltime'
+          && state.score.home - state.score.away === 1
+          && state.score.home + state.score.away >= 3) {
+          return { state, screen: 'fulltime' };
+        }
+      }
+      return { state: last, screen: 'fulltime' };
     }
     default:
       return { state: createMatch(s), screen: 'title' };

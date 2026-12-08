@@ -1,8 +1,10 @@
-// FINAL WHISTLE — round-3 unit tests.
-// Scenario tests for the six priority-A fixes: kickoff control,
+// FINAL WHISTLE — unit tests (rounds 3-4).
+// Scenario tests for the priority-A fixes: kickoff control,
 // the pass-window clock, goal classification (team match, strict
-// MASTERCLASS, every class), dribble-out restarts, and the
-// pass-by requirement for dribble beats. Headless, real update loop.
+// MASTERCLASS, every class, stale-shot retirement), dribble-out
+// restarts, the pass-by requirement for dribble beats, the genuine-
+// win requirement for the counter trigger, and the GK dive branch.
+// Headless, real update loop.
 import { createMatch, update, classifyGoal, GOAL_CLASSES } from '../game/src/match.js';
 import { autoInput } from '../game/src/ai.js';
 import { PITCH, GOAL } from '../game/src/config.js';
@@ -48,7 +50,7 @@ console.log('== goal classification ==');
   check(classifyGoal(s, 'home') === GOAL_CLASSES.MASTERCLASS, '3 passes -> TEAM MASTERCLASS');
 
   base(); s.buildUp = { team: 'home', passes: 2, wonAt: 0, wonInOwnHalf: false, beats: 0 };
-  s.lastShot = { team: 'home', dist: 120, onTarget: true };
+  s.lastShot = { team: 'home', dist: 120, onTarget: true, at: 60 };
   check(classifyGoal(s, 'home') === GOAL_CLASSES.CLEAN, '2 passes -> NOT masterclass (CLEAN FINISH)');
 
   base(); s.buildUp = { team: 'home', passes: 1, wonAt: 55, wonInOwnHalf: true, beats: 0 };
@@ -60,14 +62,26 @@ console.log('== goal classification ==');
   base(); s.buildUp = { team: 'home', passes: 0, wonAt: 0, wonInOwnHalf: false, beats: 2 };
   check(classifyGoal(s, 'home') === GOAL_CLASSES.SOLO, '2 beats -> SOLO MAGIC');
 
-  base(); s.lastShot = { team: 'home', dist: 250, onTarget: true };
+  base(); s.lastShot = { team: 'home', dist: 250, onTarget: true, at: 60 };
   check(classifyGoal(s, 'home') === GOAL_CLASSES.LONG, 'shot from 250px -> LONG-RANGE SCREAMER');
+
+  // Round-4 A2: even the SAME team's stale shot must not classify a
+  // later goal. A shot struck before the current sequence began (or
+  // long ago) is history; a fresh one inside the sequence counts.
+  base();
+  s.buildUp = { team: 'home', passes: 0, wonAt: 55, wonInOwnHalf: false, beats: 0 };
+  s.lastShot = { team: 'home', dist: 300, onTarget: true, at: 40 };
+  check(classifyGoal(s, 'home') === GOAL_CLASSES.CLEAN,
+    'A2(r4): stale same-team shot from before the sequence does NOT make it LONG-RANGE');
+  s.lastShot = { team: 'home', dist: 300, onTarget: true, at: 58 };
+  check(classifyGoal(s, 'home') === GOAL_CLASSES.LONG,
+    'A2(r4): a fresh shot inside the sequence still classifies LONG-RANGE');
 
   // A3: the opponents' build-up and a stale opponent lastShot must
   // never classify OUR goal — and must still classify theirs.
   base();
   s.buildUp = { team: 'away', passes: 5, wonAt: 59, wonInOwnHalf: true, beats: 3 };
-  s.lastShot = { team: 'away', dist: 300, onTarget: true };
+  s.lastShot = { team: 'away', dist: 300, onTarget: true, at: 60 };
   check(classifyGoal(s, 'home') === GOAL_CLASSES.CLEAN,
     'A3: opponent buildUp/lastShot do not leak into home goal');
   check(classifyGoal(s, 'away') === GOAL_CLASSES.MASTERCLASS,
@@ -90,7 +104,7 @@ console.log('== kickoff control ==');
   s.ball.owner = null;
   s.ball.x = PITCH.x + PITCH.w - 20; s.ball.y = CY;
   s.ball.vx = 700; s.ball.vy = 0; s.ball.lastTouch = 'home';
-  s.lastShot = { team: 'home', dist: 120, onTarget: true };
+  s.lastShot = { team: 'home', dist: 120, onTarget: true, at: s.elapsed };
   let sawGoal = false;
   for (let i = 0; i < 120 && !sawGoal; i++) {
     update(s, autoInput(s, s.rng), DT);
@@ -243,6 +257,114 @@ console.log('== dribble beats ==');
       'A6: separating sideways without going past is NOT a beat');
     check(defender.beatClose === false, 'A6: dissolved encounter disarms the tracker');
   }
+}
+
+// ---------- Round-4 A1: counter trigger only on a genuine win ----------
+console.log('== counter trigger (round-4 A1) ==');
+{
+  // A completed pass between teammates must NOT flash justWon: the
+  // ball never left the team's substantive possession.
+  const s = toPlay(21);
+  const mf = s.home.find((p) => p.slot === 'MF');
+  for (const p of s.away) { p.x = PITCH.x + 20; p.y = PITCH.y + 20; p.vx = 0; p.vy = 0; }
+  mf.x = PITCH.x + 400; mf.y = CY; mf.vx = 0; mf.vy = 0; mf.passCd = 0;
+  const fw = s.home.find((p) => p.slot === 'FW');
+  fw.x = PITCH.x + 650; fw.y = CY; fw.vx = 0; fw.vy = 0;
+  s.ball.owner = mf; s.ball.lastTouch = 'home';
+  s.ball.x = mf.x + 19; s.ball.y = mf.y; s.ball.vx = 0; s.ball.vy = 0;
+  s.controlled = mf;
+  s.lastPossTeam = 'home';
+  s.justWon = 0; s.justWonTeam = null;
+  const input = autoInput(s, s.rng);
+  input.pass = true; input.shoot = null;
+  update(s, input, DT);
+  let collected = null;
+  for (let i = 0; i < 120 && !collected; i++) {
+    update(s, autoInput(s, s.rng), DT);
+    if (s.ball.owner && s.ball.owner.team === 'home' && s.ball.owner !== mf) collected = s.ball.owner;
+  }
+  check(!!collected, 'A1 setup: a teammate collected the pass');
+  check(s.justWon <= 0 && s.justWonTeam !== 'home',
+    `A1: a teammate pass does NOT trigger the counter (justWon=${s.justWon}, team=${s.justWonTeam})`);
+}
+{
+  // Intercepting the opponents' pass DOES trigger it: the ball was
+  // substantively theirs until the interception.
+  const s = toPlay(21);
+  const df = s.home.find((p) => p.slot === 'DF');
+  const awayFw = s.away.find((p) => p.slot === 'FW');
+  for (const p of s.home.concat(s.away)) {
+    if (p !== df && p !== awayFw) { p.x = PITCH.x + 20; p.y = PITCH.y + 20; p.vx = 0; p.vy = 0; }
+  }
+  df.x = PITCH.x + 400; df.y = CY; df.vx = 0; df.vy = 0;
+  awayFw.x = PITCH.x + 700; awayFw.y = CY;
+  s.lastPossTeam = 'away';
+  s.justWon = 0; s.justWonTeam = null;
+  s.ball.owner = null;
+  s.ball.x = df.x - 12; s.ball.y = df.y;
+  s.ball.vx = 90; s.ball.vy = 0;
+  s.ball.lastTouch = 'away';
+  s.pendingPass = { to: awayFw, team: 'away', t: 0 };
+  update(s, NO_INPUT, DT);
+  check(s.ball.owner === df, 'A1 setup: home DF collected the away pass');
+  check(s.justWon > 0 && s.justWonTeam === 'home',
+    `A1: intercepting the opponents' ball DOES trigger the counter (justWon=${s.justWon})`);
+}
+
+// ---------- Round-4 A3: the GK dive branch actually fires ----------
+console.log('== GK dive (round-4 A3) ==');
+{
+  const s = toPlay(31);
+  const gk = s.home[0];
+  s.controlled = s.home.find((p) => p.slot === 'FW');
+  for (const p of s.home.concat(s.away)) {
+    if (p !== gk) { p.x = PITCH.x + PITCH.w / 2; p.y = PITCH.y + 20; p.vx = 0; p.vy = 0; }
+  }
+  gk.x = PITCH.x + 16; gk.y = CY; gk.vx = 0; gk.vy = 0;
+  gk.gkDive = 0; gk.decision = null; gk.thinkT = 0;
+  s.ball.owner = null;
+  s.ball.x = gk.x + 230; s.ball.y = CY + 30;
+  s.ball.vx = -700; s.ball.vy = 0;
+  s.ball.lastTouch = 'away';
+  let dove = false;
+  let saved = false;
+  for (let i = 0; i < 40 && !dove && !saved; i++) {
+    update(s, NO_INPUT, DT);
+    if (gk.gkDive > 0) dove = true;
+    if (s.events.some((e) => e.type === 'save')) saved = true;
+  }
+  check(dove || saved, `A3: keeper dives at (or saves) a shot on goal (dive=${dove}, save=${saved})`);
+}
+
+// ---------- Round-4 A4: turning or retreating manufactures no beat ----------
+console.log('== dribble beats: no false positives (round-4 A4) ==');
+{
+  const s = toPlay(11);
+  const carrier = s.home.find((p) => p.slot === 'FW');
+  const defender = s.away.find((p) => p.slot === 'DF');
+  for (const p of s.home.concat(s.away)) {
+    if (p !== carrier && p !== defender) { p.x = PITCH.x + 25; p.y = PITCH.y + 25; p.vx = 0; p.vy = 0; }
+  }
+  s.controlled = carrier;
+  s.buildUp = { team: 'home', passes: 0, wonAt: s.elapsed, wonInOwnHalf: false, beats: 0 };
+  s.regain = null;
+  function stepRaw(dx, dy, facing) {
+    carrier.x = PITCH.x + PITCH.w / 2; carrier.y = CY;
+    carrier.vx = 0; carrier.vy = 0; carrier.facing = facing;
+    defender.x = carrier.x + dx; defender.y = carrier.y + dy;
+    defender.vx = 0; defender.vy = 0; defender.tackleCd = 999;
+    s.ball.owner = carrier; s.ball.lastTouch = 'home';
+    update(s, NO_INPUT, DT);
+  }
+  stepRaw(26, 0, 0); // defender close, goal-side: encounter arms
+  check(defender.beatClose === true, 'A4 setup: close goal-side encounter arms the tracker');
+  stepRaw(26, 0, Math.PI); // carrier turns his back to goal; defender still goal-side
+  check(defender.beaten === false && s.buildUp.beats === 0,
+    'A4: turning around does NOT manufacture a beat');
+  stepRaw(44, 0, 0); // carrier checks back: the defender is now relatively further goal-side
+  stepRaw(58, 0, 0);
+  check(defender.beaten === false && s.buildUp.beats === 0,
+    'A4: retreating does NOT manufacture a beat');
 }
 
 console.log(failures === 0 ? '\nALL CLASS TESTS PASSED' : `\n${failures} FAILURE(S)`);
